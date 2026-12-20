@@ -1,0 +1,1386 @@
+"""
+slab_engine.py -- IS 456:2000 RC slab design engine
+====================================================
+Rulebook : RC Slab Design Dashboard Logic v2.0
+Textbook : Reinforced Concrete Design (2nd Ed.), Pillai & Menon
+Code     : IS 456:2000
+
+Public entry point
+------------------
+    run_slab_design(inputs: dict) -> dict
+
+The result always carries ``status`` in {"PASS", "FAIL", "ERROR", "INFO"}:
+    ERROR  pre-flight validation failed (``errors`` lists every problem)
+    INFO   the case is routed outside the automated scope (message explains)
+    FAIL   no thickness <= MAX_D satisfies every check
+    PASS   complete design (see the schema in the module docstrings below)
+
+Layout
+------
+    1. helpers                 floor/ceil, bar sizing, flexural strip design
+    2. mandatory checks        Check 1 (deflection), Check 2 (one-way shear)
+    3. pre-flight validation   validate_inputs
+    4. Module A                one-way slabs (SS, continuous, cantilever)
+    5. Module B                two-way slabs on walls / stiff beams
+    6. Module C                flat plates and flat slabs (DDM + punching)
+    7. routing + controller    run_slab_design
+
+Every auto-design loop is bounded by MAX_D (600 mm) in D_STEP (5 mm) steps.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Dict, List, Optional, Tuple
+
+from tables import (
+    CONT_SHEAR_COEFF_ELASTIC,
+    CONT_SHEAR_COEFF_TABLE13,
+    DDM_COLUMN_STRIP_SHARE,
+    DDM_END_SPAN,
+    DDM_INTERIOR_SPAN,
+    D_STEP,
+    EXPOSURE_RULES,
+    MAX_D,
+    MIN_BAR_SPACING,
+    PANEL_BOUNDARIES,
+    STANDARD_BARS,
+    SUPPORTED_FCK,
+    SUPPORTED_FY,
+    TABLE12_SLAB,
+    TWO_SPAN_ELASTIC,
+    get_exposure_requirements,
+    get_flexure_limits,
+    get_kt,
+    get_ld_over_phi,
+    get_panel_config,
+    get_table26_coeffs,
+    get_tau_c,
+    get_tau_c_max,
+    rankine_grashoff_coeffs,
+    slab_shear_k,
+    torsion_corner_factor,
+)
+
+# ---------------------------------------------------------------------------
+# 0. Constants
+# ---------------------------------------------------------------------------
+STATUS_PASS = "PASS"
+STATUS_FAIL = "FAIL"
+STATUS_ERROR = "ERROR"
+STATUS_INFO = "INFO"
+
+SUPPORT_WALL = "Wall / Stiff Beam Supported"
+SUPPORT_TWO_EDGES = "2 Opposite Edges Only"
+SUPPORT_FLEX_BEAM = "Flexible Beam Supported"
+SUPPORT_COLUMN = "Column-Supported (Flat Plate / Flat Slab)"
+SUPPORT_TYPES = (SUPPORT_WALL, SUPPORT_TWO_EDGES, SUPPORT_FLEX_BEAM, SUPPORT_COLUMN)
+
+BOUNDARY_ONE_WAY = ("Simply Supported", "Continuous", "Cantilever")
+
+# Flat-slab panel position (per direction) -> key into tables.DDM_END_SPAN
+# (None = interior span, which uses tables.DDM_INTERIOR_SPAN).
+FLAT_PANEL_POSITIONS: Dict[str, Optional[str]] = {
+    "Interior Panel": None,
+    "End Span - Exterior Edge Unrestrained": "unrestrained",
+    "End Span - No Edge Beam": "slab_no_edge_beam",
+    "End Span - With Edge Beam": "slab_edge_beam",
+    "End Span - Exterior Edge Fully Restrained": "fully_restrained",
+}
+
+CONT_SPAN_DIFF_LIMIT_PCT = 15.0          # rulebook A2 Case 3
+DDM_SPAN_DIFF_LIMIT_PCT = 100.0 / 3.0    # rulebook C2 (1/3 of the longer span)
+FIRST_INTERIOR_SHEAR_FACTOR = 1.15       # conservative, end-span first interior column (NOT in rulebook)
+FLAT_SLAB_MIN_D = 125                    # mm, rulebook C1
+TOL = 1e-9
+
+
+# ---------------------------------------------------------------------------
+# 1. Helpers
+# ---------------------------------------------------------------------------
+DROP_PROJECTION_DEFAULT = 100.0     # mm below the slab soffit (Pillai & Menon Sec. 11.4.2, Fig. 11.28b)
+DROP_PROJECTION_MIN_FRACTION = 0.25  # projection is never taken below 0.25 D
+
+
+def _exposure(c: Dict[str, Any], fck: int, phi: float) -> Dict[str, Any]:
+    """Step-1 exposure rule, with the optional user cover override (``cover_override``, mm)."""
+    ex = get_exposure_requirements(c["exposure"], fck, phi)
+    ov = c.get("cover_override") or 0.0
+    if ov > 0.0:
+        kept = [w for w in ex["warnings"] if not w.startswith("Nominal cover reduced")]
+        return {**ex, "cover": ov,
+                "warnings": kept + [f"Nominal cover set by the user to {ov:g} mm (rulebook Step 1 value overridden)."]}
+    return ex
+
+
+def floor_to_5(val: float) -> int:
+    """Largest multiple of 5 that is <= val (tolerant of float noise)."""
+    return int(math.floor(val / 5.0 + 1e-9) * 5)
+
+
+def ceil_to_5(val: float) -> int:
+    """Smallest multiple of 5 that is >= val (tolerant of float noise)."""
+    return int(math.ceil(val / 5.0 - 1e-9) * 5)
+
+
+def bar_area(phi: float) -> float:
+    """Area of one bar, mm^2."""
+    return math.pi * phi * phi / 4.0
+
+
+def bars_up_to(D: float) -> List[int]:
+    """Standard bars with phi <= D/8 (IS 456 Cl. 26.5.2.2), ascending."""
+    return [b for b in STANDARD_BARS if b <= D / 8.0 + TOL]
+
+
+def step_phi_for_depth(phi: int, D: float) -> Optional[int]:
+    """phi unchanged if phi <= D/8, else the next smaller standard size (None if none fits)."""
+    allowed = bars_up_to(D)
+    if not allowed:
+        return None
+    if phi in allowed:
+        return phi
+    smaller = [b for b in allowed if b <= phi]
+    return smaller[-1] if smaller else None
+
+
+def _dedupe(items: List[str]) -> List[str]:
+    seen, out = set(), []
+    for s in items:
+        if s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def _phi_change_note(phi_user: int, phi_final: int) -> str:
+    reason = "phi <= D/8, Cl. 26.5.2.2" if phi_final < phi_user else "bar spacing >= 75 mm"
+    return f"Main bar diameter changed from {phi_user} mm to {phi_final} mm ({reason})."
+
+
+def size_bars(Ast_reqd: float, phi_start: int, D: float, s_cap: float) -> Optional[Dict[str, Any]]:
+    """
+    Choose bar size and spacing for a required area (mm^2 per metre).
+
+    Starts from phi_start (stepped down if phi > D/8) and steps UP through the
+    standard sizes (phi <= D/8) until the spacing is >= MIN_BAR_SPACING
+    (constructability guard).  Returns None if no size works.
+    """
+    phi0 = step_phi_for_depth(phi_start, D)
+    if phi0 is None:
+        return None
+    for phi in [b for b in bars_up_to(D) if b >= phi0]:
+        s_calc = 1000.0 * bar_area(phi) / Ast_reqd if Ast_reqd > 0 else s_cap
+        s = floor_to_5(min(s_calc, s_cap))
+        if s >= MIN_BAR_SPACING:
+            return {
+                "phi": phi,
+                "spacing": s,
+                "Ast_reqd": round(Ast_reqd, 1),
+                "Ast_prov": round(1000.0 * bar_area(phi) / s, 1),
+            }
+    return None
+
+
+def design_flexural_strip(
+    Mu_kNm: float, d: float, D: float, fck: int, fy: int, phi: int, s_cap: Optional[float] = None
+) -> Dict[str, Any]:
+    """
+    Module A3 for a 1000 mm strip: R check, Ast,reqd, Ast,min, spacing.
+
+    status: "OK" | "DEPTH_FAIL" (R > R_lim) | "CONGESTION" (spacing < 75 mm).
+    ``s_cap`` overrides the main-bar spacing cap min(3d, 300).
+    """
+    b = 1000.0
+    lim = get_flexure_limits(fy, fck)
+    R_lim, min_pt = lim["R_lim"], lim["min_pt"]
+    Mu = abs(Mu_kNm)
+    R = Mu * 1e6 / (b * d * d)
+    if R > R_lim + 1e-12:
+        return {"status": "DEPTH_FAIL", "R": round(R, 3), "R_lim": round(R_lim, 3)}
+
+    if R > 0.0:
+        pt_reqd = (50.0 * fck / fy) * (1.0 - math.sqrt(max(0.0, 1.0 - 4.598 * R / fck)))
+    else:
+        pt_reqd = 0.0
+    Ast_reqd = pt_reqd / 100.0 * b * d
+    Ast_min = min_pt / 100.0 * b * D
+    Ast_design = max(Ast_reqd, Ast_min)
+
+    cap = s_cap if s_cap is not None else min(3.0 * d, 300.0)
+    s_calc = b * bar_area(phi) / Ast_design
+    s_prov = floor_to_5(min(s_calc, cap))
+    if s_prov < MIN_BAR_SPACING:
+        return {"status": "CONGESTION", "phi": phi, "spacing": s_prov, "Ast_design": round(Ast_design, 1)}
+
+    Ast_prov = b * bar_area(phi) / s_prov
+    return {
+        "status": "OK",
+        "Mu": round(Mu, 2),
+        "R": round(R, 3),
+        "R_lim": round(R_lim, 3),
+        "pt_reqd": round(pt_reqd, 4),
+        "Ast_reqd": round(Ast_reqd, 2),
+        "Ast_min": round(Ast_min, 2),
+        "Ast_design": round(Ast_design, 2),
+        "Ast_prov": round(Ast_prov, 2),
+        "pt_prov": round(100.0 * Ast_prov / (b * d), 4),
+        "phi": phi,
+        "spacing": s_prov,
+        "d": round(d, 1),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2. Mandatory checks (rulebook Section 4)
+# ---------------------------------------------------------------------------
+def deflection_check(
+    lx_eff: float, d: float, ld_basic: float, pt_prov: float, Ast_reqd: float, Ast_prov: float,
+    fy: int, kc: float = 1.0,
+) -> Tuple[Dict[str, Any], List[str]]:
+    """Check 1: (l/d)prov <= (l/d)basic * kt * kc, kt from Table 5.2 with clamping."""
+    fst = 0.58 * fy * (Ast_reqd / Ast_prov)
+    kt, kt_warn = get_kt(pt_prov, fst)
+    ld_max = ld_basic * kt * kc
+    ld_prov = lx_eff / d
+    return (
+        {
+            "ok": ld_prov <= ld_max + TOL,
+            "ld_basic": ld_basic,
+            "kt": kt,
+            "kc": kc,
+            "fst": round(fst, 1),
+            "ld_prov": round(ld_prov, 2),
+            "ld_max": round(ld_max, 2),
+        },
+        kt_warn,
+    )
+
+
+def shear_check(Vu_kN: float, d: float, D: float, pt_support: float, fck: int) -> Tuple[Dict[str, Any], List[str]]:
+    """Check 2: tau_v <= k tau_c and tau_v <= 0.5 tau_c,max (solid slab)."""
+    tau_v = max(Vu_kN, 0.0) * 1000.0 / (1000.0 * d)
+    k = slab_shear_k(D)
+    tau_c, warn = get_tau_c(pt_support, fck)
+    limit = 0.5 * get_tau_c_max(fck)
+    return (
+        {
+            "ok": tau_v <= k * tau_c + TOL and tau_v <= limit + TOL,
+            "Vu": round(max(Vu_kN, 0.0), 2),
+            "tau_v": round(tau_v, 3),
+            "k": k,
+            "tau_c": tau_c,
+            "k_tau_c": round(k * tau_c, 3),
+            "tau_max_limit": round(limit, 3),
+        },
+        warn,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. Pre-flight validation (rulebook Section 1)
+# ---------------------------------------------------------------------------
+def _num(
+    inp: Dict[str, Any], key: str, errors: List[str], *, label: str, required: bool = True,
+    default: Any = None, lo: Optional[float] = None, hi: Optional[float] = None,
+    strict_lo: bool = False, integer: bool = False,
+) -> Any:
+    raw = inp.get(key)
+    if raw is None or raw == "":
+        if required:
+            errors.append(f"Missing input: {label}.")
+        return default
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        errors.append(f"{label} must be a number (got {raw!r}).")
+        return default
+    if not math.isfinite(v):
+        errors.append(f"{label} must be a finite number.")
+        return default
+    if lo is not None and (v < lo or (strict_lo and v <= lo)):
+        errors.append(f"{label} must be {'>' if strict_lo else '>='} {lo:g}.")
+    if hi is not None and v > hi:
+        errors.append(f"{label} must be <= {hi:g}.")
+    if integer:
+        if abs(v - round(v)) > 1e-9:
+            errors.append(f"{label} must be a whole number.")
+        return int(round(v))
+    return v
+
+
+def validate_inputs(inp: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str], List[str]]:
+    """
+    Reject invalid input before any routing.  Returns (clean, errors, warnings);
+    ``clean`` is only meaningful when ``errors`` is empty.
+    """
+    errors: List[str] = []
+    warnings: List[str] = []
+    c: Dict[str, Any] = {}
+
+    support = inp.get("support_type")
+    if support not in SUPPORT_TYPES:
+        errors.append(f"Unknown support type {support!r}; choose from {list(SUPPORT_TYPES)}.")
+    c["support_type"] = support
+    column = support == SUPPORT_COLUMN
+
+    # Geometry
+    c["lxn"] = _num(inp, "lxn", errors, label="Shorter clear span l_xn (mm)", lo=0.0, strict_lo=True)
+    c["lyn"] = _num(inp, "lyn", errors, label="Longer clear span l_yn (mm)", lo=0.0, strict_lo=True)
+    if c["lxn"] is not None and c["lyn"] is not None and c["lyn"] < c["lxn"]:
+        errors.append("Invalid spans: require l_yn >= l_xn.")
+    c["bs"] = _num(inp, "bs", errors, label="Support width b_s (mm)", required=not column,
+                   default=0.0, lo=0.0, strict_lo=not column)
+
+    # Loads
+    c["w_LL"] = _num(inp, "w_LL", errors, label="Live load w_LL (kN/m2)", lo=0.0)
+    c["w_FF"] = _num(inp, "w_FF", errors, label="Floor finish / partition load w_FF (kN/m2)", lo=0.0)
+
+    # Materials
+    exposure = inp.get("exposure")
+    if exposure not in EXPOSURE_RULES:
+        errors.append(f"Unknown exposure {exposure!r}; choose from {list(EXPOSURE_RULES)}.")
+    c["exposure"] = exposure
+    for key, allowed, label in (
+        ("fck", SUPPORTED_FCK, "Concrete grade f_ck (MPa)"),
+        ("fy", SUPPORTED_FY, "Steel grade f_y (MPa)"),
+        ("phi", STANDARD_BARS, "Main bar diameter (mm)"),
+        ("phi_dist", STANDARD_BARS, "Distributor bar diameter (mm)"),
+    ):
+        v = _num(inp, key, errors, label=label, integer=True)
+        if v is not None and v not in allowed:
+            errors.append(f"{label} must be one of {list(allowed)}.")
+        c[key] = v
+
+    # System parameters
+    c["n_spans"] = _num(inp, "n_spans", errors, label="Number of spans", required=False,
+                        default=1, lo=1, integer=True)
+    c["span_diff_pct"] = _num(inp, "span_diff_pct", errors, label="Max adjacent span difference (%)",
+                              required=False, default=0.0, lo=0.0, hi=100.0)
+    c["corner_restrained"] = bool(inp.get("corner_restrained", True))
+    c["cant_continuous"] = bool(inp.get("cant_continuous", False))
+    c["beam_depth"] = _num(inp, "beam_depth", errors, label="Supporting beam depth D_beam (mm)",
+                           required=False, default=0.0, lo=0.0)
+    c["D_min"] = _num(inp, "D_min", errors, label="Minimum overall depth D_min (mm)",
+                      required=False, default=0.0, lo=0.0)
+    c["cover_override"] = _num(inp, "cover_override", errors, label="Nominal cover override (mm)",
+                               required=False, default=0.0, lo=0.0)
+    c["alpha_bm"] = _num(inp, "alpha_bm", errors, label="Average beam/slab stiffness ratio alpha_bm",
+                         required=False, default=0.0, lo=0.0)
+
+    # Boundary condition
+    boundary = inp.get("boundary_type")
+    c["boundary_type"] = boundary
+    r_clear = (c["lyn"] / c["lxn"]) if c["lxn"] and c["lyn"] else None
+    if support == SUPPORT_TWO_EDGES:
+        if boundary not in BOUNDARY_ONE_WAY:
+            errors.append(f"A slab on 2 opposite edges needs a boundary condition from {list(BOUNDARY_ONE_WAY)}.")
+    elif support == SUPPORT_WALL:
+        allowed = list(BOUNDARY_ONE_WAY) + list(PANEL_BOUNDARIES)
+        if boundary not in allowed:
+            errors.append("Unknown boundary condition; choose Simply Supported / Cantilever or a panel Type 1-9.")
+        elif boundary == "Continuous" and r_clear is not None and r_clear <= 2.0 + TOL:
+            errors.append("A four-edge supported slab with l_yn/l_xn <= 2 acts two-way: "
+                          "select the panel type (1-9) that describes which edges are continuous.")
+    if boundary == "Continuous" and c["n_spans"] is not None and c["n_spans"] < 2:
+        errors.append("A continuous one-way slab needs at least 2 spans.")
+
+    # Column-supported inputs (Module C)
+    if column:
+        c["c1"] = _num(inp, "c1", errors, label="Column dimension c1 along x (mm)", lo=0.0, strict_lo=True)
+        c["c2"] = _num(inp, "c2", errors, label="Column dimension c2 along y (mm)", lo=0.0, strict_lo=True)
+        c["H"] = _num(inp, "H", errors, label="Floor height H (mm)", required=False,
+                      default=3000.0, lo=0.0, strict_lo=True)
+        if inp.get("Dd") not in (None, 0, 0.0, ""):
+            errors.append("D_d is no longer an input: the drop depth is D_d = D + drop_projection and follows D "
+                          "as the design loop steps the slab thickness. Give 'drop_projection' (mm) and 'xd' instead.")
+        c["xd"] = _num(inp, "xd", errors, label="Drop panel extension x_d (mm)", required=False, default=0.0, lo=0.0)
+        c["drop_projection"] = _num(inp, "drop_projection", errors, label="Drop projection below the slab (mm)",
+                                    required=False, default=DROP_PROJECTION_DEFAULT, lo=0.0)
+        if (c["xd"] or 0.0) > 0.0 and (c["drop_projection"] or 0.0) <= 0.0:
+            errors.append("Drop projection must be > 0 mm when a drop panel (x_d > 0) is given.")
+        c["cap_c1"] = _num(inp, "cap_c1", errors, label="Column capital size along x (mm)", required=False, default=0.0, lo=0.0)
+        c["cap_c2"] = _num(inp, "cap_c2", errors, label="Column capital size along y (mm)", required=False, default=0.0, lo=0.0)
+        for ax in ("x", "y"):
+            pos = inp.get(f"panel_position_{ax}", "Interior Panel")
+            if pos not in FLAT_PANEL_POSITIONS:
+                errors.append(f"panel_position_{ax} must be one of {list(FLAT_PANEL_POSITIONS)}.")
+            c[f"panel_position_{ax}"] = pos
+        c["alpha_edge_beam"] = _num(inp, "alpha_edge_beam", errors, label="Edge beam stiffness ratio alpha_b",
+                                    required=False, default=0.0, lo=0.0)
+        c["n_spans_y"] = _num(inp, "n_spans_y", errors, label="Number of spans in y direction", required=False,
+                              default=c["n_spans"] or 1, lo=1, integer=True)
+        c["column_offset_pct"] = _num(inp, "column_offset_pct", errors, label="Column offset (% of span)",
+                                      required=False, default=0.0, lo=0.0, hi=100.0)
+        c["lateral_loads"] = bool(inp.get("lateral_loads", False))
+
+    return c, errors, warnings
+
+
+# ---------------------------------------------------------------------------
+# 4. MODULE A -- one-way slabs (Chapters 5 & 10)
+# ---------------------------------------------------------------------------
+def one_way_effective_span(
+    lxn: float, bs: float, d: float, boundary: str, cant_continuous: bool
+) -> Tuple[float, str]:
+    """Effective span per IS 456 Cl. 22.2 (rulebook A1)."""
+    if boundary == "Cantilever":
+        if cant_continuous:
+            return lxn, "Cantilever continuous over its support: l_x = l_xn (from face of support)"
+        return lxn + d / 2.0, "Isolated cantilever: l_x = l_xn + d/2"
+    if boundary == "Continuous" and bs > min(lxn / 12.0, 600.0):
+        return (
+            lxn + min(d / 2.0, bs / 2.0),
+            "Continuous, wide supports: critical end span l_x = l_xn + min(d/2, b_s/2)",
+        )
+    return min(lxn + d, lxn + bs), "Simply supported rule: l_x = min(l_xn + d, l_xn + b_s)"
+
+
+def one_way_interior_span(lxn: float, bs: float, d: float) -> float:
+    """Effective length of an interior span of a continuous slab (IS 456 Cl. 22.2): the clear span when the
+    support is wider than min(l_xn/12, 600 mm), otherwise the simply-supported rule."""
+    if bs > min(lxn / 12.0, 600.0):
+        return lxn
+    return min(lxn + d, lxn + bs)
+
+
+def _coef_moment(entry: Dict[str, float], wu_DL: float, wu_LL: float, lx_m: float) -> float:
+    return (entry["DL"] * wu_DL + entry["LL"] * wu_LL) * lx_m ** 2
+
+
+def _one_way_attempt(c: Dict[str, Any], D: float, phi: int) -> Dict[str, Any]:
+    """Full Module A design at a given (D, phi).  status: OK | DEPTH_FAIL | CONGESTION."""
+    fck, fy = c["fck_used"], c["fy"]
+    boundary = c["boundary_one_way"]
+    ex = _exposure(c, fck, phi)
+    cover = ex["cover"]
+    d = D - cover - phi / 2.0
+    if d <= 0:
+        return {"status": "DEPTH_FAIL"}
+
+    lxn = c["lxn"]
+    lxn_m = lxn / 1000.0
+    lx, span_note = one_way_effective_span(lxn, c["bs"], d, boundary, c["cant_continuous"])
+    lx_m = lx / 1000.0
+
+    # A2: loads
+    w_sw = 25.0 * D / 1000.0
+    wu_DL = 1.5 * (w_sw + c["w_FF"])
+    wu_LL = 1.5 * c["w_LL"]
+    wu = wu_DL + wu_LL
+
+    # A2: design actions
+    n_spans = c["n_spans_eff"]
+    spans = None
+    if boundary == "Cantilever":
+        Mu_neg, Mu_pos = wu * lx_m ** 2 / 2.0, 0.0
+        moments = {"Mu_pos": 0.0, "Mu_neg": round(Mu_neg, 2)}
+        note = "Cantilever One-Way Slab (Mu = wu*lx^2/2, hogging at support)"
+        ld_basic = 7.0
+        Vu = wu * lxn_m  # critical section taken at the support face (conservative)
+        shear_note = "Cantilever: Vu = wu*l_xn at the support face (conservative)"
+    elif boundary == "Simply Supported":
+        Mu_pos, Mu_neg = wu * lx_m ** 2 / 8.0, 0.0
+        moments = {"Mu_pos": round(Mu_pos, 2), "Mu_neg": 0.0}
+        note = "Simply Supported One-Way Slab (Mu = wu*lx^2/8)"
+        ld_basic = 20.0
+        Vu = wu * (0.5 * lxn_m - d / 1000.0)
+        shear_note = "Vu = wu*(0.5*l_xn - d)"
+    else:  # Continuous
+        ld_basic = 23.0  # critical end span: one discontinuous edge (rulebook A1)
+        if n_spans >= 3 and c["span_diff_pct"] <= CONT_SPAN_DIFF_LIMIT_PCT + TOL:
+            l_int_m = one_way_interior_span(lxn, c["bs"], d) / 1000.0
+            l_avg_m = 0.5 * (lx_m + l_int_m)                 # first interior support: average of the two spans
+            spans = {"l_end_m": round(lx_m, 3), "l_int_m": round(l_int_m, 3), "l_first_support_m": round(l_avg_m, 3)}
+            m_end_neg = _coef_moment(TABLE12_SLAB["end_support_neg"], wu_DL, wu_LL, lx_m)
+            m_end_pos = _coef_moment(TABLE12_SLAB["end_span_pos"], wu_DL, wu_LL, lx_m)
+            m_first_neg = _coef_moment(TABLE12_SLAB["first_interior_neg"], wu_DL, wu_LL, l_avg_m)
+            m_int_pos = _coef_moment(TABLE12_SLAB["interior_span_pos"], wu_DL, wu_LL, l_int_m)
+            m_other_neg = _coef_moment(TABLE12_SLAB["other_interior_neg"], wu_DL, wu_LL, l_int_m)
+            Mu_pos = max(m_end_pos, m_int_pos)
+            Mu_neg = max(m_end_neg, m_first_neg, m_other_neg)
+            moments = {
+                "Mu_pos": round(Mu_pos, 2), "Mu_neg": round(Mu_neg, 2),
+                "end_support_neg": round(m_end_neg, 2), "end_span_pos": round(m_end_pos, 2),
+                "first_interior_support_neg": round(m_first_neg, 2),
+                "interior_span_pos": round(m_int_pos, 2),
+                "other_interior_support_neg": round(m_other_neg, 2),
+            }
+            note = "Continuous One-Way Slab (>= 3 spans, IS 456 Table 12 coefficients)"
+            span_note += (f"; interior span l_int = {l_int_m:.3f} m; first interior support uses the average "
+                          f"(l_end + l_int)/2 = {l_avg_m:.3f} m")
+            v_coef = CONT_SHEAR_COEFF_TABLE13
+        else:
+            Mu_neg = _coef_moment(TWO_SPAN_ELASTIC["support_neg"], wu_DL, wu_LL, lx_m)
+            Mu_pos = _coef_moment(TWO_SPAN_ELASTIC["span_pos"], wu_DL, wu_LL, lx_m)
+            moments = {"Mu_pos": round(Mu_pos, 2), "Mu_neg": round(Mu_neg, 2)}
+            note = "Continuous One-Way Slab (2-Span / Unequal-Span Elastic Fallback)"
+            v_coef = CONT_SHEAR_COEFF_ELASTIC
+        Vu = wu * (v_coef * lxn_m - d / 1000.0)
+        shear_note = f"Vu = wu*({v_coef:g}*l_xn - d) at the first interior support (IS 456 Table 13)"
+    Vu = max(Vu, 0.0)
+
+    # A3: flexural reinforcement (bottom = sagging, top = hogging)
+    flex_bot = design_flexural_strip(Mu_pos, d, D, fck, fy, phi) if Mu_pos > 0 else None
+    flex_top = design_flexural_strip(Mu_neg, d, D, fck, fy, phi) if Mu_neg > 0 else None
+    parts = [f for f in (flex_bot, flex_top) if f is not None]
+    if any(f["status"] == "DEPTH_FAIL" for f in parts):
+        return {"status": "DEPTH_FAIL"}
+    if any(f["status"] == "CONGESTION" for f in parts):
+        return {"status": "CONGESTION"}
+
+    # A3: distribution steel (Ast,dist = Ast,min, s <= min(5d, 450))
+    min_pt = get_flexure_limits(fy, fck)["min_pt"]
+    Ast_dist = min_pt / 100.0 * 1000.0 * D
+    dist = size_bars(Ast_dist, c["phi_dist"], D, min(5.0 * d, 450.0))
+    if dist is None:
+        return {"status": "CONGESTION"}
+
+    # Check 1: deflection (tension steel at the critical section)
+    ten = flex_top if boundary == "Cantilever" else flex_bot
+    defl, kt_warn = deflection_check(
+        lx, d, ld_basic, ten["pt_prov"], ten["Ast_reqd"], ten["Ast_prov"], fy
+    )
+    # Check 2: one-way shear, tau_c from the steel in tension at the support
+    support_steel = flex_top if flex_top is not None else flex_bot
+    shear, tau_warn = shear_check(Vu, d, D, support_steel["pt_prov"], fck)
+
+    return {
+        "status": "OK",
+        "phi": phi, "cover": cover, "d": d, "lx": lx, "lx_m": lx_m, "span_note": span_note,
+        "w_sw": w_sw, "wu_DL": wu_DL, "wu_LL": wu_LL, "wu": wu,
+        "moments": moments, "spans": spans, "note": note, "shear_note": shear_note,
+        "flex_bot": flex_bot, "flex_top": flex_top, "dist": dist,
+        "defl": defl, "shear": shear,
+        "checks": {"deflection (l/d)": defl["ok"], "one-way shear": shear["ok"]},
+        "warnings": list(ex["warnings"]) + kt_warn + tau_warn,
+    }
+
+
+def design_one_way(c: Dict[str, Any], base_warnings: List[str]) -> Dict[str, Any]:
+    """Module A controller: trial depth (A1) + bounded auto-design loop (Section 4)."""
+    boundary = c["boundary_one_way"]
+    phi_user = c["phi"]
+    cover0 = _exposure(c, c["fck_used"], phi_user)["cover"]
+    if boundary == "Cantilever":
+        d_trial = c["lxn"] / 8.0
+    elif boundary == "Simply Supported":
+        d_trial = c["lxn"] / 25.0
+    else:
+        d_trial = c["lxn"] / 32.0
+    D = max(
+        ceil_to_5(d_trial + cover0 + phi_user / 2.0),
+        ceil_to_5(cover0 + phi_user / 2.0 + 50.0),  # pre-flight: D_initial >= Cmin + phi/2 + 50
+    )
+
+    return run_bounded_loop(c, _one_way_attempt, D, _build_one_way_result, base_warnings)
+
+
+def _build_one_way_result(c: Dict[str, Any], a: Dict[str, Any], D: int, base_warnings: List[str]) -> Dict[str, Any]:
+    boundary = c["boundary_one_way"]
+    warnings = list(base_warnings) + a["warnings"]
+    if a["phi"] != c["phi"]:
+        warnings.append(_phi_change_note(c["phi"], a["phi"]))
+    if a["dist"]["phi"] != c["phi_dist"]:
+        warnings.append(f"Distributor bar diameter changed from {c['phi_dist']} mm to {a['dist']['phi']} mm "
+                        f"(phi <= D/8 / spacing >= 75 mm).")
+
+    anchorage = None
+    if boundary == "Cantilever":
+        anchorage = ceil_to_5(get_ld_over_phi(c["fy"], c["fck_used"]) * a["phi"])
+
+    defl, shear = a["defl"], a["shear"]
+    return {
+        "status": STATUS_PASS,
+        "module": "A",
+        "classification": a["note"],
+        "D": D,
+        "cover": a["cover"],
+        "dx": round(a["d"], 1),
+        "dy": None,
+        "lx_m": round(a["lx_m"], 3),
+        "wu": round(a["wu"], 2),
+        "wu_DL": round(a["wu_DL"], 2),
+        "wu_LL": round(a["wu_LL"], 2),
+        "w_sw": round(a["w_sw"], 3),
+        "fck_used": c["fck_used"],
+        "phi": a["phi"],
+        "Vu": shear["Vu"],
+        "moments": a["moments"],
+        "continuous_spans": a["spans"],
+        "reinf_short": a["flex_bot"],        # sagging (bottom) main steel
+        "reinf_short_top": a["flex_top"],    # hogging (top) main steel
+        "reinf_long": None,
+        "reinf_long_top": None,
+        "reinf_dist": {
+            "phi": a["dist"]["phi"], "spacing": a["dist"]["spacing"],
+            "Ast_reqd": a["dist"]["Ast_reqd"], "Ast_prov": a["dist"]["Ast_prov"],
+        },
+        "torsion_mesh": None,
+        "anchorage_Ld_mm": anchorage,
+        "audit": {
+            "ld_prov": defl["ld_prov"], "ld_max": defl["ld_max"], "ld_basic": defl["ld_basic"],
+            "kt": defl["kt"], "fst": defl["fst"],
+            "tau_v": shear["tau_v"], "k": shear["k"], "tau_c": shear["tau_c"],
+            "k_tau_c": shear["k_tau_c"], "tau_max_limit": shear["tau_max_limit"],
+            "deflection_ok": True, "shear_ok": True,
+            "effective_span_rule": a["span_note"], "shear_rule": a["shear_note"],
+        },
+        "warnings": _dedupe(warnings),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Generic bounded auto-design loop (rulebook Section 4 guardrail)
+# ---------------------------------------------------------------------------
+def run_bounded_loop(c, attempt_fn, D_start, build_fn, base_warnings):
+    """
+    Walk D upward in D_STEP increments while D <= MAX_D.  For each D:
+      * step phi down if phi > D/8 (Cl. 26.5.2.2);
+      * try the current bar, then larger standard sizes (phi <= D/8) while the
+        spacing is < MIN_BAR_SPACING; if none works, increase D;
+      * an R > R_lim failure increases D (a larger bar cannot help);
+      * accept the first D whose attempt reports every named check as True.
+
+    ``attempt_fn(c, D, phi)`` returns {"status": "OK" | "DEPTH_FAIL" | "CONGESTION",
+    "phi": int, "checks": {name: bool}, ...}.  The loop cannot run forever: each
+    pass either returns or raises D by D_STEP toward MAX_D.
+    """
+    phi_cur = c["phi"]
+    D = max(int(D_start), ceil_to_5(c.get("D_min") or 0.0))   # optional user minimum thickness
+    last_reasons: List[str] = ["no thickness evaluated"]
+    if D > MAX_D:
+        last_reasons = [f"the trial depth alone already gives D = {D} mm"]
+    while D <= MAX_D:
+        stepped = step_phi_for_depth(phi_cur, D)
+        if stepped is None:
+            last_reasons = ["no standard bar satisfies phi <= D/8"]
+            D += D_STEP
+            continue
+        phi_cur = stepped
+
+        accepted: Optional[Dict[str, Any]] = None
+        hit_depth = False
+        for phi_try in [b for b in bars_up_to(D) if b >= phi_cur]:
+            att = attempt_fn(c, D, phi_try)
+            if att["status"] == "DEPTH_FAIL":
+                hit_depth = True
+                break
+            if att["status"] == "CONGESTION":
+                continue
+            accepted = att
+            break
+        if accepted is None:
+            last_reasons = (["flexure (R > R_lim)"] if hit_depth
+                            else ["bar spacing < 75 mm at every permitted bar size"])
+            D += D_STEP
+            continue
+
+        phi_cur = accepted["phi"]
+        failed = [name for name, ok in accepted["checks"].items() if not ok]
+        if not failed:
+            return build_fn(c, accepted, D, base_warnings)
+        last_reasons = failed
+        D += D_STEP
+
+    return {
+        "status": STATUS_FAIL,
+        "message": (
+            f"Required slab thickness exceeds MAX_D = {MAX_D} mm (last failing check: "
+            f"{', '.join(last_reasons)}). Review span, load, or consider a beam-supported / ribbed system."
+        ),
+        "warnings": _dedupe(base_warnings),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 5. MODULE B -- two-way slabs on walls / stiff beams (Chapter 11, Sec. 11.2)
+# ---------------------------------------------------------------------------
+def two_way_ld_basic(cfg: Optional[Dict[str, Any]]) -> float:
+    """
+    (l/d)basic for the SHORT span (rulebook B1: 20 SS, 26 continuous, 23 two
+    adjacent edges discontinuous).  Set by the continuity of the two LONG edges
+    (the supports of the short span); never above 23 unless the panel is interior.
+    """
+    if cfg is None:
+        return 20.0
+    if cfg["nd"] == 0:
+        return 26.0
+    cont_long = sum(1 for e in (cfg["l1"], cfg["l2"]) if e == "C")
+    return min({2: 26.0, 1: 23.0, 0: 20.0}[cont_long], 23.0)
+
+
+def _torsion_schedule(
+    cfg: Dict[str, Any], lx: float, dx: float, D: float, phi: int, Ast_x_prov: float
+) -> Optional[Dict[str, Any]]:
+    """Explicit 4-layer corner torsion mesh (rulebook B3, IS 456 Cl. D-1.8)."""
+    mesh = ceil_to_5(0.2 * lx)
+    counts = {"discontinuous": 0, "mixed": 0, "continuous": 0}
+    for s_edge in (cfg["s1"], cfg["s2"]):
+        for l_edge in (cfg["l1"], cfg["l2"]):
+            f = torsion_corner_factor(s_edge, l_edge)
+            counts["discontinuous" if f == 0.75 else ("mixed" if f == 0.375 else "continuous")] += 1
+
+    texts = {
+        "discontinuous": "Not required (no corner where two discontinuous edges meet)",
+        "mixed": "Not required (no corner with one continuous and one discontinuous edge)",
+    }
+    details: Dict[str, Any] = {"discontinuous": None, "mixed": None}
+    for key, factor in (("discontinuous", 0.75), ("mixed", 0.375)):
+        if counts[key] == 0:
+            continue
+        Ast_t = factor * Ast_x_prov
+        sized = size_bars(Ast_t, phi, D, min(3.0 * dx, 300.0))
+        if sized is None:
+            return None
+        n_bars = math.ceil(0.2 * lx / sized["spacing"] - 1e-9) + 1
+        text = (f"4 layers of {n_bars}-{sized['phi']}mm @ {sized['spacing']}mm c/c "
+                f"over ({mesh} x {mesh}) mm [{factor:g} Ast,x+ per layer]")
+        details[key] = {"corners": counts[key], "factor": factor, "Ast_per_layer": round(Ast_t, 1),
+                        "n_bars": n_bars, "text": text, **sized}
+        texts[key] = text
+    return {
+        "mesh_zone_mm": f"{mesh} x {mesh}",
+        "mesh_zone_size_mm": mesh,
+        "discontinuous_corner": texts["discontinuous"],
+        "mixed_corner": texts["mixed"],
+        "corner_counts": counts,
+        "details": details,
+    }
+
+
+def _discontinuous_edge_steel(
+    cfg: Dict[str, Any], xb: Dict[str, Any], yb: Dict[str, Any], phi: int, D: float,
+    dx: float, dy: float, lx: float, ly: float,
+) -> Optional[Dict[str, Any]]:
+    """Top steel at discontinuous edges: 0.5 Ast,midspan extending 0.1 l into the span (rulebook B3)."""
+    out: Dict[str, Any] = {"short_span_bars_at_long_edges": None, "long_span_bars_at_short_edges": None}
+    n_long = sum(1 for e in (cfg["l1"], cfg["l2"]) if e == "D")
+    n_short = sum(1 for e in (cfg["s1"], cfg["s2"]) if e == "D")
+    if n_long:
+        s = size_bars(0.5 * xb["Ast_prov"], phi, D, min(3.0 * dx, 300.0))
+        if s is None:
+            return None
+        out["short_span_bars_at_long_edges"] = {**s, "edges": n_long, "extent_mm": ceil_to_5(0.1 * lx)}
+    if n_short:
+        s = size_bars(0.5 * yb["Ast_prov"], phi, D, min(3.0 * dy, 300.0))
+        if s is None:
+            return None
+        out["long_span_bars_at_short_edges"] = {**s, "edges": n_short, "extent_mm": ceil_to_5(0.1 * ly)}
+    return out
+
+
+def _two_way_attempt(c: Dict[str, Any], D: float, phi: int) -> Dict[str, Any]:
+    """Full Module B design at a given (D, phi)."""
+    fck, fy = c["fck_used"], c["fy"]
+    cfg = c["panel_cfg"]
+    restrained = c["use_table26"]
+    ex = _exposure(c, fck, phi)
+    cover = ex["cover"]
+    dx = D - cover - phi / 2.0
+    dy = dx - phi                     # long-span bars sit above the short-span bars
+    if dy <= 0:
+        return {"status": "DEPTH_FAIL"}
+
+    lxn, lyn, bs = c["lxn"], c["lyn"], c["bs"]
+    lx = min(lxn + dx, lxn + bs)
+    ly = max(min(lyn + dy, lyn + bs), lx)     # keep r = ly/lx >= 1 for square panels
+    r = ly / lx
+    lx_m = lx / 1000.0
+    warns = list(ex["warnings"])
+
+    w_sw = 25.0 * D / 1000.0
+    wu = 1.5 * (w_sw + c["w_FF"]) + 1.5 * c["w_LL"]
+
+    # B2: moment coefficients
+    if restrained:
+        co, cw = get_table26_coeffs(c["panel_type_no"], r)
+        warns += cw
+        note = f"Two-Way Restrained Slab ({c['boundary_type']})"
+    else:
+        co = rankine_grashoff_coeffs(r)
+        note = "Two-Way Simply Supported Slab (Corners Unrestrained, Rankine-Grashoff)"
+    ax_pos, ax_neg = co["alpha_x_pos"], co["alpha_x_neg"]
+    ay_pos, ay_neg = co["alpha_y_pos"], co["alpha_y_neg"]
+    Mux_pos, Mux_neg = ax_pos * wu * lx_m ** 2, ax_neg * wu * lx_m ** 2
+    Muy_pos, Muy_neg = ay_pos * wu * lx_m ** 2, ay_neg * wu * lx_m ** 2
+
+    # B3: middle-strip steel (bottom both ways; top at continuous edges)
+    flex: Dict[str, Dict[str, Any]] = {
+        "x_bot": design_flexural_strip(Mux_pos, dx, D, fck, fy, phi),
+        "y_bot": design_flexural_strip(Muy_pos, dy, D, fck, fy, phi),
+    }
+    if Mux_neg > 0:
+        flex["x_top"] = design_flexural_strip(Mux_neg, dx, D, fck, fy, phi)
+    if Muy_neg > 0:
+        flex["y_top"] = design_flexural_strip(Muy_neg, dy, D, fck, fy, phi)
+    if any(f["status"] == "DEPTH_FAIL" for f in flex.values()):
+        return {"status": "DEPTH_FAIL"}
+    if any(f["status"] == "CONGESTION" for f in flex.values()):
+        return {"status": "CONGESTION"}
+    xb, yb = flex["x_bot"], flex["y_bot"]
+
+    # B3: edge strips carry Ast,min only
+    Ast_min = get_flexure_limits(fy, fck)["min_pt"] / 100.0 * 1000.0 * D
+    edge_x = size_bars(Ast_min, c["phi_dist"], D, min(3.0 * dx, 300.0))
+    edge_y = size_bars(Ast_min, c["phi_dist"], D, min(3.0 * dy, 300.0))
+    if edge_x is None or edge_y is None:
+        return {"status": "CONGESTION"}
+    edge_strips = {
+        "short_span_bars": {**edge_x, "edge_strip_width_mm": round(0.125 * ly), "middle_strip_width_mm": round(0.75 * ly)},
+        "long_span_bars": {**edge_y, "edge_strip_width_mm": round(0.125 * lx), "middle_strip_width_mm": round(0.75 * lx)},
+    }
+
+    disc_top = None
+    torsion = None
+    if restrained:
+        disc_top = _discontinuous_edge_steel(cfg, xb, yb, phi, D, dx, dy, lx, ly)
+        torsion = _torsion_schedule(cfg, lx, dx, D, phi, xb["Ast_prov"])
+        if disc_top is None or torsion is None:
+            return {"status": "CONGESTION"}
+
+    # Check 1: deflection on the short span (governing)
+    ld_basic = two_way_ld_basic(cfg if restrained else None)
+    defl, kt_warn = deflection_check(lx, dx, ld_basic, xb["pt_prov"], xb["Ast_reqd"], xb["Ast_prov"], fy)
+
+    # Check 2: one-way shear with d_av = (dx + dy)/2  (rulebook Check 2 / Eq. 11.14)
+    d_av = 0.5 * (dx + dy)
+    Vu = max(wu * (0.5 * lxn / 1000.0 - d_av / 1000.0), 0.0)
+    support_steel = flex.get("x_top", xb)
+    shear, tau_warn = shear_check(Vu, d_av, D, support_steel["pt_prov"], fck)
+
+    return {
+        "status": "OK", "phi": phi, "cover": cover, "dx": dx, "dy": dy,
+        "lx": lx, "ly": ly, "lx_m": lx_m, "r": r, "w_sw": w_sw, "wu": wu, "note": note,
+        "alphas": {"alpha_x_pos": ax_pos, "alpha_x_neg": ax_neg, "alpha_y_pos": ay_pos, "alpha_y_neg": ay_neg},
+        "moments": {"Mux_pos": round(Mux_pos, 2), "Mux_neg": round(Mux_neg, 2),
+                    "Muy_pos": round(Muy_pos, 2), "Muy_neg": round(Muy_neg, 2)},
+        "flex": flex, "edge_strips": edge_strips, "disc_top": disc_top, "torsion": torsion,
+        "defl": defl, "shear": shear,
+        "checks": {"deflection (l/d)": defl["ok"], "one-way shear": shear["ok"]},
+        "warnings": warns + kt_warn + tau_warn,
+    }
+
+
+def design_two_way(c: Dict[str, Any], base_warnings: List[str]) -> Dict[str, Any]:
+    """Module B controller: trial depth (B1) + bounded auto-design loop."""
+    phi = c["phi"]
+    cover0 = _exposure(c, c["fck_used"], phi)["cover"]
+    cfg = c["panel_cfg"] if c["use_table26"] else None
+    d_min_pre = ceil_to_5(cover0 + phi / 2.0 + 50.0)   # pre-flight: D_initial >= Cmin + phi/2 + 50
+
+    if c["lxn"] <= 3500.0 and c["w_LL"] <= 3.0:
+        simply_supported = cfg is None or cfg["nd"] == 4
+        if c["fy"] == 250:
+            ratio = 35.0 if simply_supported else 40.0
+        else:
+            ratio = 28.0 if simply_supported else 32.0
+        D_start = max(ceil_to_5(c["lxn"] / ratio), d_min_pre)          # Eq. 11.1 shortcut
+    else:
+        d_trial = c["lxn"] / (two_way_ld_basic(cfg) * 1.5)             # kt ~ 1.5
+        D_start = max(ceil_to_5(d_trial + cover0 + phi / 2.0), d_min_pre)
+
+    return run_bounded_loop(c, _two_way_attempt, D_start, _build_two_way_result, base_warnings)
+
+
+def _build_two_way_result(c: Dict[str, Any], a: Dict[str, Any], D: int, base_warnings: List[str]) -> Dict[str, Any]:
+    warnings = list(base_warnings) + a["warnings"]
+    if a["phi"] != c["phi"]:
+        warnings.append(_phi_change_note(c["phi"], a["phi"]))
+    flex, defl, shear = a["flex"], a["defl"], a["shear"]
+    return {
+        "status": STATUS_PASS,
+        "module": "B",
+        "classification": a["note"],
+        "D": D,
+        "cover": a["cover"],
+        "dx": round(a["dx"], 1),
+        "dy": round(a["dy"], 1),
+        "lx_m": round(a["lx_m"], 3),
+        "r": round(a["r"], 3),
+        "wu": round(a["wu"], 2),
+        "w_sw": round(a["w_sw"], 3),
+        "fck_used": c["fck_used"],
+        "phi": a["phi"],
+        "Vu": shear["Vu"],
+        "alphas": a["alphas"],
+        "moments": a["moments"],
+        "reinf_short": flex["x_bot"],
+        "reinf_short_top": flex.get("x_top"),
+        "reinf_long": flex["y_bot"],
+        "reinf_long_top": flex.get("y_top"),
+        "reinf_dist": None,
+        "edge_strips": a["edge_strips"],
+        "discontinuous_edge_top": a["disc_top"],
+        "torsion_mesh": a["torsion"],
+        "anchorage_Ld_mm": None,
+        "audit": {
+            "ld_prov": defl["ld_prov"], "ld_max": defl["ld_max"], "ld_basic": defl["ld_basic"],
+            "kt": defl["kt"], "fst": defl["fst"],
+            "tau_v": shear["tau_v"], "k": shear["k"], "tau_c": shear["tau_c"],
+            "k_tau_c": shear["k_tau_c"], "tau_max_limit": shear["tau_max_limit"],
+            "deflection_ok": True, "shear_ok": True,
+        },
+        "notes": ["At a continuous edge shared with another panel, design the top steel for the larger of the two "
+                  "panels' hogging moments (no moment redistribution)."],
+        "warnings": _dedupe(warnings),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 6. MODULE C -- column-supported slabs: flat plates and flat slabs
+#    (Sections 11.5-11.8; IS 456 Cl. 31)
+# ---------------------------------------------------------------------------
+def flat_slab_min_thickness(
+    ln: float, fy: int, D: float, drop_active: bool, xd: float, Dd: float, edge_increase: bool
+) -> float:
+    """
+    C1 minimum thickness for deflection control (Eq. 11.25-11.26), ln = longer clear span (mm).
+    Flat plate / capitals:  D >= ln (0.6 + fy/1000) / 30
+    Drop panels (Dd > D):   D >= ln (0.6 + fy/1000) / [30 {1 + (2 xd/ln)(Dd - D)/D}]
+    +10 % when a discontinuous edge has no stiff edge beam (alpha_b < 0.8); never below 125 mm.
+    """
+    base = ln * (0.6 + fy / 1000.0)
+    if drop_active:
+        D_req = base / (30.0 * (1.0 + (2.0 * xd / ln) * (Dd - D) / D))
+    else:
+        D_req = base / 30.0
+    if edge_increase:
+        D_req *= 1.10
+    return max(D_req, float(FLAT_SLAB_MIN_D))
+
+
+def punching_check(
+    *, wu: float, panel_area_m2: float, c1: float, c2: float, d: float, fck: int, fy: int,
+    M1_kNm: float, M2_kNm: float, shear_factor: float = 1.0,
+) -> Dict[str, Any]:
+    """
+    C3 punching (two-way) shear at an INTERIOR support, IS 456 Cl. 31.6.
+
+    b1 = c1 + d, b2 = c2 + d; critical perimeter bo = 2 (b1 + b2) at d/2 from the face.
+    Vu2 = shear_factor * wu * (panel area - b1*b2);  tau_v2 = Vu2/(bo d) + gamma_v M c / Jc
+    with gamma_f = 1 / [1 + (2/3) sqrt(b_dir / b_perp)],  gamma_v = 1 - gamma_f,
+    Jc = d b^3/6 + b d^3/6 + d b_perp b^2/2,  c = b/2.  M1 acts along c1 (x), M2 along c2 (y);
+    the governing direction is reported.
+    tau_c2 = ks 0.25 sqrt(fck),  ks = min(0.5 + beta_c, 1.0),  beta_c = min(c1,c2)/max(c1,c2).
+    PASS if tau_v2 <= tau_c2;  REINF if <= 1.5 tau_c2 (Asv = (tau_v2 - 0.5 tau_c2) bo d / 0.87 fy);  else FAIL.
+    """
+    b1, b2 = c1 + d, c2 + d
+    bo = 2.0 * (b1 + b2)
+    Vu2 = shear_factor * wu * (panel_area_m2 - b1 * b2 / 1e6)
+    tau_shear = Vu2 * 1000.0 / (bo * d)
+
+    def moment_stress(M_kNm: float, b_dir: float, b_perp: float) -> Tuple[float, float, float]:
+        gamma_f = 1.0 / (1.0 + (2.0 / 3.0) * math.sqrt(b_dir / b_perp))
+        gamma_v = 1.0 - gamma_f
+        Jc = d * b_dir ** 3 / 6.0 + b_dir * d ** 3 / 6.0 + d * b_perp * b_dir ** 2 / 2.0
+        return gamma_v * M_kNm * 1e6 * (b_dir / 2.0) / Jc, gamma_f, Jc
+
+    t1, g1, J1 = moment_stress(M1_kNm, b1, b2)
+    t2, g2, J2 = moment_stress(M2_kNm, b2, b1)
+    tau_m, governing = (t1, "x") if t1 >= t2 else (t2, "y")
+    tau_v2 = tau_shear + tau_m
+
+    beta_c = min(c1, c2) / max(c1, c2)
+    ks = min(0.5 + beta_c, 1.0)
+    tau_c2 = ks * 0.25 * math.sqrt(fck)
+
+    if tau_v2 <= tau_c2 + TOL:
+        status = "PASS"
+    elif tau_v2 <= 1.5 * tau_c2 + TOL:
+        status = "REINF"
+    else:
+        status = "FAIL"
+    Asv = (tau_v2 - 0.5 * tau_c2) * bo * d / (0.87 * fy) if status == "REINF" else None
+    return {
+        "status": status, "d": round(d, 1), "bo": round(bo, 1),
+        "Vu2": round(Vu2, 2), "tau_shear": round(tau_shear, 3), "tau_moment": round(tau_m, 3),
+        "governing_moment_direction": governing,
+        "gamma_f_x": round(g1, 3), "gamma_f_y": round(g2, 3),
+        "M_unbalanced_x": round(M1_kNm, 2), "M_unbalanced_y": round(M2_kNm, 2),
+        "beta_c": round(beta_c, 3), "ks": round(ks, 3),
+        "tau_v2": round(tau_v2, 3), "tau_c2": round(tau_c2, 3),
+        "ratio": round(tau_v2 / tau_c2, 3),
+        "Asv_mm2": round(Asv, 1) if Asv is not None else None,
+    }
+
+
+def _ddm_direction(
+    l1: float, l2: float, ln: float, wu: float, pos_key: Optional[str],
+    d: float, D: float, phi: int, fck: int, fy: int,
+) -> Dict[str, Any]:
+    """
+    DDM for one direction: Mo = wu l2 ln^2 / 8, longitudinal split (Cl. 31.4.3),
+    column-strip / middle-strip split (Cl. 31.5.5), then Module A3 per strip.
+    """
+    Mo = wu * (l2 / 1000.0) * (ln / 1000.0) ** 2 / 8.0
+    if pos_key is None:
+        co = {"int_neg": DDM_INTERIOR_SPAN["neg"], "pos": DDM_INTERIOR_SPAN["pos"], "ext_neg": 0.0}
+    else:
+        co = DDM_END_SPAN[pos_key]
+    totals = {"neg_int": co["int_neg"] * Mo, "pos": co["pos"] * Mo, "neg_ext": co["ext_neg"] * Mo}
+
+    b_cs = 0.5 * min(l1, l2)            # 0.25 min(l1, l2) on each side of the column line
+    b_ms = l2 - b_cs
+    share = DDM_COLUMN_STRIP_SHARE
+    strip_moments = {
+        "column": {k: share[k] * totals[k] for k in totals},
+        "middle": {k: (1.0 - share[k]) * totals[k] for k in totals},
+    }
+    widths = {"column": b_cs, "middle": b_ms}
+
+    out: Dict[str, Any] = {
+        "status": "OK", "Mo": round(Mo, 2), "l1": round(l1), "l2": round(l2), "ln": round(ln),
+        "totals": {k: round(v, 2) for k, v in totals.items()},
+    }
+    for strip in ("column", "middle"):
+        res: Dict[str, Any] = {"width_mm": round(widths[strip])}
+        for loc, M_total in strip_moments[strip].items():
+            if M_total <= 1e-9:
+                res[loc] = None
+                continue
+            f = design_flexural_strip(M_total / (widths[strip] / 1000.0), d, D, fck, fy, phi)
+            if f["status"] != "OK":
+                return {"status": f["status"]}
+            res[loc] = {**f, "M_strip_kNm": round(M_total, 2)}
+        out[f"{strip}_strip"] = res
+    return out
+
+
+def _unbalanced_moment(Mo: float, wu_LL: float, l2: float, ln: float, pos_key: Optional[str]) -> float:
+    """
+    Gravity unbalanced moment at the interior column (kN.m).
+    Pattern-loading estimate 0.07[(wDL + 0.5 wLL) - wDL] l2 ln^2 = 0.035 wLL l2 ln^2 (equal spans),
+    and, for an end span, the difference of the two adjoining negative moments.
+    """
+    pattern = 0.035 * wu_LL * (l2 / 1000.0) * (ln / 1000.0) ** 2
+    if pos_key is None:
+        return pattern
+    diff = max(DDM_END_SPAN[pos_key]["int_neg"] - DDM_INTERIOR_SPAN["neg"], 0.0) * Mo
+    return max(pattern, diff)
+
+
+def _flat_attempt(c: Dict[str, Any], D: float, phi: int) -> Dict[str, Any]:
+    """Module C design at a given (D, phi): C1 thickness, DDM flexure, punching shear."""
+    fck, fy = c["fck_used"], c["fy"]
+    ex = _exposure(c, fck, phi)
+    cover = ex["cover"]
+    dx = D - cover - phi / 2.0
+    dy = dx - phi
+    d_avg = D - cover - phi
+    if dy <= 0:
+        return {"status": "DEPTH_FAIL"}
+    warns = list(ex["warnings"])
+
+    c1e, c2e = c["c1_eff"], c["c2_eff"]
+    lx_cc, ly_cc = c["lx_cc"], c["ly_cc"]
+    xd = c["xd"]
+    drop_active = c["has_drop"]
+    proj_user = c["drop_projection"] if drop_active else 0.0
+    proj = max(proj_user, ceil_to_5(DROP_PROJECTION_MIN_FRACTION * D)) if drop_active else 0.0
+    Dd = D + proj                                          # drop depth follows D as the loop steps it
+    B1, B2 = c1e + 2.0 * xd, c2e + 2.0 * xd
+
+    # loads (drop-panel weight smeared over the panel)
+    w_drop = 25.0 * (Dd - D) / 1000.0 * (B1 * B2) / (lx_cc * ly_cc) if drop_active else 0.0
+    wu_DL = 1.5 * (25.0 * D / 1000.0 + w_drop + c["w_FF"])
+    wu_LL = 1.5 * c["w_LL"]
+    wu = wu_DL + wu_LL
+
+    # C1: minimum thickness for deflection control
+    ln_long = max(c["lxn"], c["lyn"])
+    D_req = flat_slab_min_thickness(ln_long, fy, D, drop_active, xd, Dd, c["edge_increase"])
+    if D + TOL < D_req:
+        return {"status": "OK", "phi": phi, "checks": {"minimum thickness (C1)": False}}
+
+    # C2: DDM flexure in both directions
+    dirs: Dict[str, Dict[str, Any]] = {}
+    for ax, l1, l2, ln, d, pos in (
+        ("x", lx_cc, ly_cc, c["ln_x"], dx, c["pos_key_x"]),
+        ("y", ly_cc, lx_cc, c["ln_y"], dy, c["pos_key_y"]),
+    ):
+        res = _ddm_direction(l1, l2, ln, wu, pos, d, D, phi, fck, fy)
+        if res["status"] != "OK":
+            return {"status": res["status"]}
+        dirs[ax] = res
+
+    # Check 1 (rulebook Section 4): l/d on the longer span, kc = 0.9 for flat slabs without drop panels
+    end_span = c["pos_key_x"] is not None or c["pos_key_y"] is not None
+    long_ax = "y" if ly_cc >= lx_cc else "x"
+    l_long, d_long = (ly_cc, dy) if long_ax == "y" else (lx_cc, dx)
+    ten = dirs[long_ax]["column_strip"]["pos"]
+    kc = 1.0 if drop_active else 0.9
+    defl, kt_warn = deflection_check(l_long, d_long, 23.0 if end_span else 26.0, ten["pt_prov"],
+                                     ten["Ast_reqd"], ten["Ast_prov"], fy, kc)
+    warns += kt_warn
+
+    # C3: punching shear
+    M_x = _unbalanced_moment(dirs["x"]["Mo"], wu_LL, ly_cc, c["ln_x"], c["pos_key_x"])
+    M_y = _unbalanced_moment(dirs["y"]["Mo"], wu_LL, lx_cc, c["ln_y"], c["pos_key_y"])
+    sf = FIRST_INTERIOR_SHEAR_FACTOR if end_span else 1.0
+    area = lx_cc * ly_cc / 1e6
+    d_col = (Dd - cover - phi) if drop_active else d_avg
+    pc_col = punching_check(wu=wu, panel_area_m2=area, c1=c1e, c2=c2e, d=d_col, fck=fck, fy=fy,
+                            M1_kNm=M_x, M2_kNm=M_y, shear_factor=sf)
+    checks = {"minimum thickness (C1)": True, "deflection (l/d)": defl["ok"],
+              "punching shear at column": pc_col["status"] != "FAIL"}
+    pc_drop = None
+    if drop_active:
+        pc_drop = punching_check(wu=wu, panel_area_m2=area, c1=B1, c2=B2, d=d_avg, fck=fck, fy=fy,
+                                 M1_kNm=M_x, M2_kNm=M_y, shear_factor=sf)
+        checks["punching shear at drop edge"] = pc_drop["status"] != "FAIL"
+
+    return {
+        "status": "OK", "phi": phi, "cover": cover, "dx": dx, "dy": dy, "d_avg": d_avg,
+        "wu": wu, "wu_DL": wu_DL, "wu_LL": wu_LL, "w_drop": w_drop,
+        "drop_active": drop_active, "Dd": Dd, "proj": proj, "proj_user": proj_user, "D_req": D_req, "dirs": dirs,
+        "pc_col": pc_col, "pc_drop": pc_drop, "shear_factor": sf, "defl": defl,
+        "checks": checks, "warnings": warns,
+    }
+
+
+def _efm_required(c: Dict[str, Any], failed: List[str], D_c1: float, warnings: List[str]) -> Dict[str, Any]:
+    return {
+        "status": STATUS_INFO,
+        "module": "C",
+        "route": "EFM",
+        "message": (
+            "Direct Design Method conditions not satisfied (" + "; ".join(failed) + "). The Equivalent Frame "
+            "Method (Eq. 11.45-11.46) is required for this slab and is not automated by this engine. "
+            f"Indicative minimum thickness from the C1 deflection rule: D >= {ceil_to_5(D_c1)} mm."
+        ),
+        "ddm_conditions": c.get("ddm_conditions", []),
+        "D_min_C1": ceil_to_5(D_c1),
+        "warnings": _dedupe(warnings),
+    }
+
+
+def design_flat_slab(c: Dict[str, Any], base_warnings: List[str]) -> Dict[str, Any]:
+    """Module C controller: DDM applicability (C2), then the bounded loop on D."""
+    fy = c["fy"]
+    c1e = max(c["c1"], c["cap_c1"])
+    c2e = max(c["c2"], c["cap_c2"])
+    lx_cc, ly_cc = c["lxn"] + c1e, c["lyn"] + c2e
+    warnings = list(base_warnings)
+
+    ln_x, ln_y = c["lxn"], c["lyn"]
+    if ln_x < 0.65 * lx_cc:
+        ln_x = 0.65 * lx_cc
+        warnings.append("Clear span l_n in x is below 0.65 l_1; l_n taken as 0.65 l_1 (Cl. 31.4.2.2).")
+    if ln_y < 0.65 * ly_cc:
+        ln_y = 0.65 * ly_cc
+        warnings.append("Clear span l_n in y is below 0.65 l_1; l_n taken as 0.65 l_1 (Cl. 31.4.2.2).")
+
+    has_drop = c["xd"] > 0
+    if has_drop:
+        B1, B2 = c1e + 2.0 * c["xd"], c2e + 2.0 * c["xd"]
+        if B1 >= lx_cc or B2 >= ly_cc:
+            return {"status": STATUS_ERROR, "message": "Drop panel plan size exceeds the panel; reduce x_d.",
+                    "errors": ["Drop panel plan size exceeds the panel; reduce x_d."]}
+        if c["xd"] + c1e / 2.0 < lx_cc / 6.0 or c["xd"] + c2e / 2.0 < ly_cc / 6.0:
+            warnings.append("Drop panel extends less than l/6 from the column centre-line in at least one "
+                            "direction (IS 456 Cl. 31.2.2).")
+
+    pos_x = FLAT_PANEL_POSITIONS[c["panel_position_x"]]
+    pos_y = FLAT_PANEL_POSITIONS[c["panel_position_y"]]
+    edge_increase = (pos_x is not None or pos_y is not None) and c["alpha_edge_beam"] < 0.8
+    c.update({
+        "c1_eff": c1e, "c2_eff": c2e, "lx_cc": lx_cc, "ly_cc": ly_cc, "ln_x": ln_x, "ln_y": ln_y,
+        "has_drop": has_drop, "pos_key_x": pos_x, "pos_key_y": pos_y, "edge_increase": edge_increase,
+    })
+
+    # C2: DDM applicability (load-ratio condition is evaluated at the converged D)
+    r_cc = ly_cc / lx_cc
+    conds = [
+        ("N_spans >= 3 in each direction", c["n_spans"] >= 3 and c["n_spans_y"] >= 3),
+        ("aspect ratio l_y/l_x <= 2.0", r_cc <= 2.0 + TOL),
+        ("column offset <= 10 % of span", c["column_offset_pct"] <= 10.0 + TOL),
+        ("successive span difference <= 1/3 of the longer span", c["span_diff_pct"] <= DDM_SPAN_DIFF_LIMIT_PCT + TOL),
+        ("no lateral loads on the frame", not c["lateral_loads"]),
+    ]
+    c["ddm_conditions"] = [{"condition": k, "ok": bool(v)} for k, v in conds]
+    failed = [k for k, v in conds if not v]
+    if failed:
+        D_c1 = flat_slab_min_thickness(max(c["lxn"], c["lyn"]), fy, 0.0, False, 0.0, 0.0, edge_increase)
+        return _efm_required(c, failed, D_c1, warnings)
+
+    cover0 = _exposure(c, c["fck_used"], c["phi"])["cover"]
+    D_start = max(FLAT_SLAB_MIN_D, ceil_to_5(cover0 + c["phi"] / 2.0 + 50.0))
+    return run_bounded_loop(c, _flat_attempt, D_start, _build_flat_result, warnings)
+
+
+def _build_flat_result(c: Dict[str, Any], a: Dict[str, Any], D: int, base_warnings: List[str]) -> Dict[str, Any]:
+    warnings = list(base_warnings) + a["warnings"]
+    # DDM condition 5 depends on the converged self-weight
+    if a["wu_LL"] > 3.0 * a["wu_DL"] + TOL:
+        c["ddm_conditions"].append({"condition": "w_u,LL <= 3.0 w_u,DL", "ok": False})
+        return _efm_required(c, ["w_u,LL > 3.0 w_u,DL"], a["D_req"], warnings)
+    c["ddm_conditions"].append({"condition": "w_u,LL <= 3.0 w_u,DL", "ok": True})
+
+    if a["phi"] != c["phi"]:
+        warnings.append(_phi_change_note(c["phi"], a["phi"]))
+
+    pc_col, pc_drop = a["pc_col"], a["pc_drop"]
+    reinf_needed = pc_col["status"] == "REINF" or (pc_drop is not None and pc_drop["status"] == "REINF")
+    notes = [
+        "Punching shear is checked at an interior column (rulebook C3). Edge and corner columns need "
+        "reduced-perimeter checks that are outside the rulebook and are not performed.",
+        "Unbalanced moments are estimated from DDM; the governing direction is checked (no biaxial interaction).",
+        "Flexural steel uses the slab effective depth (no credit for the drop panel).",
+    ]
+    if a["shear_factor"] > 1.0:
+        notes.append(f"Vu2 increased by {int(round((a['shear_factor'] - 1.0) * 100))} % at the first interior "
+                     "column of an end span (conservative allowance; not in the rulebook).")
+    if reinf_needed:
+        warnings.append("Punching shear reinforcement is required (tau_c2 < tau_v2 <= 1.5 tau_c2).")
+
+    if a["drop_active"] and a["proj"] > a["proj_user"] + TOL:
+        warnings.append(f"Drop projection raised from {a['proj_user']:g} mm to {a['proj']:g} mm "
+                        f"(not less than 0.25 D = {DROP_PROJECTION_MIN_FRACTION * D:g} mm).")
+    classification = ("Flat Slab with Drop Panel (Direct Design Method)" if a["drop_active"]
+                      else "Flat Plate (Direct Design Method)")
+    return {
+        "status": STATUS_PASS,
+        "module": "C",
+        "classification": classification,
+        "D": D,
+        "Dd": int(a["Dd"]) if a["drop_active"] else None,
+        "drop_projection": int(a["proj"]) if a["drop_active"] else None,
+        "cover": a["cover"],
+        "dx": round(a["dx"], 1),
+        "dy": round(a["dy"], 1),
+        "d_avg": round(a["d_avg"], 1),
+        "wu": round(a["wu"], 2),
+        "wu_DL": round(a["wu_DL"], 2),
+        "wu_LL": round(a["wu_LL"], 2),
+        "fck_used": c["fck_used"],
+        "phi": a["phi"],
+        "thickness": {"D_req_C1": round(a["D_req"], 1), "edge_beam_increase_applied": c["edge_increase"]},
+        "ddm": {"conditions": c["ddm_conditions"]},
+        "moments": {"x": {**a["dirs"]["x"]["totals"], "Mo": a["dirs"]["x"]["Mo"]},
+                    "y": {**a["dirs"]["y"]["totals"], "Mo": a["dirs"]["y"]["Mo"]}},
+        "reinf_strips": {"x": a["dirs"]["x"], "y": a["dirs"]["y"]},
+        "punching": {"column": pc_col, "drop_edge": pc_drop, "shear_reinforcement_required": reinf_needed},
+        "audit": {
+            "D_req_C1": round(a["D_req"], 1), "D_provided": D,
+            "ld_prov": a["defl"]["ld_prov"], "ld_max": a["defl"]["ld_max"], "ld_basic": a["defl"]["ld_basic"],
+            "kt": a["defl"]["kt"], "kc": a["defl"]["kc"], "deflection_ok": True,
+            "tau_v2": pc_col["tau_v2"], "tau_c2": pc_col["tau_c2"], "punching_ratio": pc_col["ratio"],
+            "punching_status": pc_col["status"],
+        },
+        "notes": notes,
+        "warnings": _dedupe(warnings),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 7. Routing (rulebook Step 2) and master controller
+# ---------------------------------------------------------------------------
+def beam_required_depth(D: float, r: float) -> float:
+    """Stiff-beam rule (Sec. 11.3.2): D_beam >= 2.5 D (r <= 1.5) or 1.5 r D (r > 1.5)."""
+    return 2.5 * D if r <= 1.5 else 1.5 * r * D
+
+
+def _flexible_beam_info(c: Dict[str, Any], warnings: List[str]) -> Dict[str, Any]:
+    """Slabs on flexible beams are routed to Module C (DDM/EFM with beams): report, do not design."""
+    out: Dict[str, Any] = {
+        "status": STATUS_INFO,
+        "module": "C",
+        "route": "flexible beams",
+        "message": ("Flexible beam support: the slab must be analysed by Module C (Direct Design / Equivalent "
+                    "Frame Method with beams). Beam-supported frame analysis is not automated by this engine."),
+        "warnings": _dedupe(warnings),
+    }
+    if c["alpha_bm"] > 0:
+        beta = c["lyn"] / c["lxn"]
+        a_bm = min(c["alpha_bm"], 2.0)
+        D_min = c["lyn"] * (0.6 + c["fy"] / 1000.0) / (30.0 + 4.0 * beta * a_bm)
+        out["D_min_C1"] = max(ceil_to_5(D_min), FLAT_SLAB_MIN_D)
+        out["message"] += (f" Indicative minimum thickness (Eq. 11.27, alpha_bm = {a_bm:g}): "
+                           f"D >= {out['D_min_C1']} mm.")
+    return out
+
+
+def run_slab_design(inputs: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Master v2.0 controller.
+
+    Pre-flight validation -> Step 1 (grade / cover) -> Step 2 (routing) -> Module A / B / C
+    -> optional supporting-beam stiffness verification.  Never raises on user input; every
+    problem is reported through ``status`` / ``message`` / ``errors``.
+    """
+    clean, errors, warnings = validate_inputs(inputs)
+    if errors:
+        return {"status": STATUS_ERROR, "message": " | ".join(errors), "errors": errors}
+
+    c: Dict[str, Any] = dict(clean)
+
+    # Step 1: material and cover enforcement (grade upgrade is reported once, here)
+    ex = _exposure(c, c["fck"], c["phi"])
+    c["fck_used"] = ex["fck"]
+    warnings.extend(w for w in ex["warnings"] if w.startswith("Concrete grade upgraded"))
+
+    support = c["support_type"]
+
+    # Step 2.1: column-supported systems go straight to Module C
+    if support == SUPPORT_COLUMN:
+        return design_flat_slab(c, warnings)
+    if support == SUPPORT_FLEX_BEAM:
+        return _flexible_beam_info(c, warnings)
+
+    # Step 2.3: aspect-ratio routing for wall / stiff-beam supported slabs
+    boundary = c["boundary_type"]
+    r_clear = c["lyn"] / c["lxn"]
+    c["n_spans_eff"] = c["n_spans"]
+    one_way = support == SUPPORT_TWO_EDGES or boundary == "Cantilever" or r_clear > 2.0 + TOL
+
+    if one_way:
+        if boundary in BOUNDARY_ONE_WAY:
+            c["boundary_one_way"] = boundary
+        else:  # panel type chosen but l_yn/l_xn > 2: spans between the two long edges
+            cfg = get_panel_config(boundary)
+            if any(cfg[k] == "C" for k in ("l1", "l2")):
+                c["boundary_one_way"] = "Continuous"
+                if c["n_spans"] < 2:
+                    c["n_spans_eff"] = 2
+                    warnings.append("Continuity at a long edge with N_spans < 2: treated as a 2-span "
+                                    "continuous slab (elastic fallback).")
+            else:
+                c["boundary_one_way"] = "Simply Supported"
+            warnings.append(f"l_yn/l_xn = {r_clear:.2f} > 2.0: slab acts one-way along the short span "
+                            f"({c['boundary_one_way']}).")
+        result = design_one_way(c, warnings)
+    else:
+        if boundary in PANEL_BOUNDARIES:
+            cfg = get_panel_config(boundary)
+            c["panel_type_no"] = int(cfg["type"])
+            c["use_table26"] = c["corner_restrained"]
+            c["panel_cfg"] = cfg if c["corner_restrained"] else None
+            if not c["corner_restrained"] and cfg["nd"] != 4:
+                warnings.append("Corners unrestrained: all four edges are treated as simply supported "
+                                "(Rankine-Grashoff); the continuity of the selected panel type is ignored.")
+        else:  # "Simply Supported" on four edges
+            cfg = get_panel_config("Type 9: Four Edges Discontinuous (Corners Restrained)")
+            c["panel_type_no"] = int(cfg["type"])
+            c["use_table26"] = c["corner_restrained"]
+            c["panel_cfg"] = cfg if c["corner_restrained"] else None
+        result = design_two_way(c, warnings)
+
+    # Step 2.2: supporting-beam stiffness verification once D is known
+    if (result["status"] == STATUS_PASS and c["beam_depth"] > 0
+            and support in (SUPPORT_WALL, SUPPORT_TWO_EDGES)):
+        need = beam_required_depth(result["D"], r_clear)
+        if c["beam_depth"] + TOL < need:
+            return {
+                "status": STATUS_INFO,
+                "module": "C",
+                "route": "flexible beams",
+                "message": (f"Supporting beams are flexible: D_beam = {c['beam_depth']:.0f} mm < required "
+                            f"{need:.0f} mm for D = {result['D']} mm (Sec. 11.3.2). Step 2.2 routes this slab to "
+                            "Module C (DDM/EFM with beams), which is not automated by this engine."),
+                "reference_design": result,
+                "warnings": result["warnings"],
+            }
+        result.setdefault("notes", []).append(
+            f"Supporting beams verified stiff: D_beam = {c['beam_depth']:.0f} mm >= {need:.0f} mm.")
+    return result

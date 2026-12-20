@@ -794,19 +794,24 @@ def test_report_builders_handle_every_result_status():
 
 
 @cat("Dashboard")
-def test_streamlit_app_runs_for_the_textbook_examples():
+def test_streamlit_app_renders_one_consolidated_report():
     import os
     from streamlit.testing.v1 import AppTest
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py")
     at = AppTest.from_file(path, default_timeout=60)
     at.run()
-    assert not at.exception and len(at.success) == 1
-    for name in at.selectbox(key="k_example").options:
-        if name.startswith("Ex."):
-            at.selectbox(key="k_example").select(name).run()
-            assert not at.exception, name
-            assert len(at.success) == 1 and not at.error, name
-            assert len(at.get("download_button")) == 3, name
+    assert not at.exception and len(at.success) == 1 and not at.error
+    assert len(at.tabs) == 0 and len(at.get("download_button")) == 3         # one page flow, no tabs
+    assert [h.value for h in at.header][:3] == ["1. Design summary", "2. Safety audit", "3. Step-by-step calculations"]
+    assert not any("textbook" in str(getattr(w, "label", "")).lower() for w in at.selectbox)   # presets removed
+    for support, key, option in ((SUPPORT_TWO_EDGES, "k_bound_two", "Continuous"),
+                                 (SUPPORT_TWO_EDGES, "k_bound_two", "Cantilever"),
+                                 (SUPPORT_COLUMN, None, None), (SUPPORT_FLEX_BEAM, None, None)):
+        at.session_state["k_support"] = support
+        if key:
+            at.session_state[key] = option
+        at.run()
+        assert not at.exception, (support, option)
 
 
 # ---------------------------------------------------------------------------

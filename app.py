@@ -7,10 +7,10 @@ IS 456:2000 slab design (rule set v2.0, after Pillai & Menon, Reinforced Concret
 
 Layout
 ------
-* Sidebar : project name, optional textbook example loader, then the inputs.  The inputs are
-            dynamic: only the fields that matter for the chosen support system are shown.
-* Main    : status banner, headline metrics and four tabs -
-            Design summary | Step-by-step calculations | Safety audit | Report (downloads).
+* Sidebar : project name, then the inputs.  The inputs are dynamic: only the fields that matter for
+            the chosen support system are shown.
+* Main    : status banner, then one continuous design report - headline metrics, reinforcement
+            schedule, safety audit, step-by-step calculations, warnings and notes, downloads.
 
 The design is recomputed on every change (the engine takes milliseconds).  All numbers come from
 ``slab_engine.run_slab_design``; ``report.py`` only formats them.
@@ -37,10 +37,9 @@ SUPPORT_OPTIONS = [SUPPORT_WALL, SUPPORT_TWO_EDGES, SUPPORT_COLUMN, SUPPORT_FLEX
 WALL_BOUNDARIES = list(BOUNDARY_ONE_WAY) + list(PANEL_BOUNDARIES)
 TYPE9 = [k for k in PANEL_BOUNDARIES if k.startswith("Type 9")][0]
 FLAT_POSITIONS = list(FLAT_PANEL_POSITIONS)
-NO_PRESET = "- none -"
 
 # --------------------------------------------------------------------------------------------
-# Defaults and textbook examples (widget keys -> values)
+# Default input values (widget keys -> values)
 # --------------------------------------------------------------------------------------------
 DEFAULTS: Dict[str, Any] = dict(
     k_support=SUPPORT_WALL, k_bound_wall=TYPE9, k_bound_two="Simply Supported",
@@ -51,45 +50,18 @@ DEFAULTS: Dict[str, Any] = dict(
     k_wLL=3.0, k_wFF=1.0, k_exp="Moderate", k_fck=25, k_fy=415, k_phi=10, k_phid=8, k_Dmin=0, k_cov=0,
 )
 
-EXAMPLES: Dict[str, Dict[str, Any]] = {
-    "Ex. 5.2 - one-way simply supported (D fixed at 200 mm)": dict(
-        k_support=SUPPORT_TWO_EDGES, k_bound_two="Simply Supported", k_lxn=4000, k_bs=230, k_wLL=4.0, k_wFF=1.0,
-        k_exp="Moderate", k_fck=25, k_fy=415, k_phi=10, k_phid=8, k_Dmin=200, k_cov=0),
-    "Ex. 5.3 - one-way continuous, 4 spans (D fixed at 160 mm)": dict(
-        k_support=SUPPORT_TWO_EDGES, k_bound_two="Continuous", k_nsp=4, k_spdiff=0.0, k_lxn=3400, k_bs=300,
-        k_wLL=4.0, k_wFF=1.5, k_exp="Moderate", k_fck=25, k_fy=415, k_phi=8, k_phid=8, k_Dmin=160, k_cov=0),
-    "Ex. 11.2 - two-way restrained, Type 9 (D 160 mm, cover 20 mm)": dict(
-        k_support=SUPPORT_WALL, k_bound_wall=TYPE9, k_lxn=4000, k_lyn=5000, k_bs=230, k_corner=True, k_wLL=3.0,
-        k_wFF=1.0, k_exp="Mild", k_fck=20, k_fy=415, k_phi=8, k_phid=8, k_Dmin=160, k_cov=20),
-    "Ex. 11.7 - flat slab with drop panels": dict(
-        k_support=SUPPORT_COLUMN, k_lxn=6300, k_lyn=7500, k_c1=500, k_c2=500, k_H=3500, k_nsp=3, k_nspy=3,
-        k_posx=FLAT_POSITIONS[0], k_posy=FLAT_POSITIONS[0], k_drop=True, k_proj=100, k_xd=1250,
-        k_wLL=2.5, k_wFF=2.7, k_exp="Mild", k_fck=20, k_fy=415, k_phi=12, k_phid=8, k_Dmin=0, k_cov=0),
-}
-
 for _k, _v in DEFAULTS.items():
     st.session_state.setdefault(_k, _v)
-st.session_state.setdefault("k_example", NO_PRESET)
 st.session_state.setdefault("k_project", "Slab S1")
 # Widgets that are hidden in a run (e.g. l_yn for a cantilever) would lose their value; re-assigning
 # the key keeps it, so switching the system back and forth never resets the inputs.
-for _k in [*DEFAULTS, "k_example", "k_project"]:
+for _k in [*DEFAULTS, "k_project"]:
     st.session_state[_k] = st.session_state[_k]
-
-
-def load_example() -> None:
-    """on_change callback: reset every input, then apply the chosen textbook example."""
-    name = st.session_state["k_example"]
-    if name == NO_PRESET:
-        return
-    for k, v in {**DEFAULTS, **EXAMPLES[name]}.items():
-        st.session_state[k] = v
 
 
 def reset_inputs() -> None:
     for k, v in DEFAULTS.items():
         st.session_state[k] = v
-    st.session_state["k_example"] = NO_PRESET
 
 
 # --------------------------------------------------------------------------------------------
@@ -100,10 +72,6 @@ def sidebar_inputs() -> Dict[str, Any]:
     sb = st.sidebar
     sb.title("Slab design inputs")
     project = sb.text_input("Project / slab reference", key="k_project")
-    sb.selectbox("Load a textbook example (optional)", [NO_PRESET] + list(EXAMPLES), key="k_example",
-                 on_change=load_example,
-                 help="Fills the inputs with a Pillai & Menon worked example. The examples that fix a depth or "
-                      "cover use the optional overrides under 'Advanced'.")
     sb.button("Reset all inputs", on_click=reset_inputs)
 
     inp: Dict[str, Any] = {}
@@ -249,7 +217,8 @@ def render_blocks(blocks) -> None:
             st.markdown("\n".join(f"- {x}" for x in content if x))
 
 
-def tab_summary(res: Dict[str, Any], inp: Dict[str, Any]) -> None:
+def section_summary(res: Dict[str, Any], inp: Dict[str, Any]) -> None:
+    st.header("1. Design summary")
     cards = R.build_summary(res, inp)
     cols = st.columns(len(cards))
     for col, (label, value, unit) in zip(cols, cards):
@@ -278,15 +247,17 @@ def tab_summary(res: Dict[str, Any], inp: Dict[str, Any]) -> None:
         st.caption(f"Classification: {res['classification']}")
 
 
-def tab_calculations(res: Dict[str, Any], inp: Dict[str, Any]) -> None:
+def section_calculations(res: Dict[str, Any], inp: Dict[str, Any]) -> None:
+    st.header("3. Step-by-step calculations")
     st.caption("Every number below is taken from the engine result; the equations show how they combine. "
                "Moments are per metre width unless stated.")
-    for i, sec in enumerate(R.build_calculations(res, inp)):
-        with st.expander(sec["title"], expanded=(i < 2)):
-            render_blocks(sec["blocks"])
+    for sec in R.build_calculations(res, inp):
+        st.subheader(sec["title"])
+        render_blocks(sec["blocks"])
 
 
-def tab_audit(res: Dict[str, Any]) -> None:
+def section_audit(res: Dict[str, Any]) -> None:
+    st.header("2. Safety audit")
     ut = R.utilisation(res)
     n_ok = sum(u["status"] == R.STATUS_OK for u in ut)
     worst = max(ut, key=lambda u: u["ratio"])
@@ -297,7 +268,6 @@ def tab_audit(res: Dict[str, Any]) -> None:
     c3.metric("Deflection (l/d) margin", f"{(1 - defl['ratio']) * 100:.0f} %",
               delta=f"{defl['capacity'] - defl['demand']:.1f} to spare", help="(l/d) allowed minus (l/d) provided")
     c4.metric("Overall depth D", f"{res['D']} mm", delta=f"{MAX_D - res['D']} mm below the {MAX_D} mm cap", delta_color="off")
-    st.markdown("---")
     for u in ut:
         a, b, c = st.columns([3, 3, 2])
         a.markdown(f"**{u['check']}**  \n<small>{u['rule']}</small>", unsafe_allow_html=True)
@@ -310,7 +280,18 @@ def safe_name(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", text).strip("_") or "slab"
 
 
-def tab_report(res: Dict[str, Any], inp: Dict[str, Any], project: str) -> None:
+def section_notes(res: Dict[str, Any]) -> None:
+    if not (res.get("warnings") or res.get("notes")):
+        return
+    st.header("4. Warnings and engineering notes")
+    for w in res.get("warnings", []):
+        st.warning(w)
+    for n in res.get("notes", []) or []:
+        st.markdown(f"- {n}")
+
+
+def section_downloads(res: Dict[str, Any], inp: Dict[str, Any], project: str, number: str = "5") -> None:
+    st.header(f"{number}. Download the report")
     title = f"RC Slab Design - {project}"
     status_line = {"PASS": f"{res.get('classification', '')} - all checks satisfied",
                    "FAIL": "Design failed", "INFO": "Not automated for these inputs", "ERROR": "Input error"}[res["status"]]
@@ -325,8 +306,6 @@ def tab_report(res: Dict[str, Any], inp: Dict[str, Any], project: str) -> None:
                                                                   "result": res}, indent=2, default=str),
                        file_name=f"{fname}_results.json", mime="application/json")
     st.caption("Open the HTML file in a browser and use Print > Save as PDF for a PDF copy.")
-    with st.expander("Preview", expanded=True):
-        st.markdown(md)
 
 
 # --------------------------------------------------------------------------------------------
@@ -366,27 +345,16 @@ def main() -> None:
     else:
         st.success(f"**{res['classification']}** - every check is satisfied.")
         if res["module"] == "C" and res["punching"].get("shear_reinforcement_required"):
-            st.warning("Punching shear reinforcement is required at the interior column (see the Safety audit tab).")
+            st.warning("Punching shear reinforcement is required at the interior column (see the Safety audit section).")
 
     if status == "PASS":
-        t1, t2, t3, t4 = st.tabs(["Design summary", "Step-by-step calculations", "Safety audit", "Report and downloads"])
-        with t1:
-            tab_summary(res, inp)
-        with t2:
-            tab_calculations(res, inp)
-        with t3:
-            tab_audit(res)
-        with t4:
-            tab_report(res, inp, project)
-        if res.get("warnings") or res.get("notes"):
-            with st.expander("Warnings and engineering notes", expanded=bool(res.get("warnings"))):
-                for w in res.get("warnings", []):
-                    st.warning(w)
-                for n in res.get("notes", []) or []:
-                    st.markdown(f"- {n}")
+        section_summary(res, inp)
+        section_audit(res)
+        section_calculations(res, inp)
+        section_notes(res)
+        section_downloads(res, inp, project)
     else:
-        with st.expander("Report and downloads"):
-            tab_report(res, inp, project)
+        section_downloads(res, inp, project, number="1")
 
     st.divider()
     st.caption(R.DISCLAIMER)

@@ -814,6 +814,150 @@ def test_streamlit_app_renders_one_consolidated_report():
         assert not at.exception, (support, option)
 
 
+# ===========================================================================
+# 10. Fixed-depth (site-restricted) design and audit
+# ===========================================================================
+def _fixed(inp, D):
+    return run_slab_design({**inp, "D_fixed": D})
+
+
+@cat("Fixed depth")
+def test_fixed_depth_off_leaves_auto_design_untouched():
+    """D_fixed = 0 / None / absent: same numbers as before and no fixed-depth keys in the result."""
+    import slab_engine as eng
+    for inp in (PM52, PM53, PM112, BASE_FLAT):
+        ref = run_slab_design(inp)
+        for off in ({"D_fixed": 0}, {"D_fixed": None}, {"D_fixed": ""}):
+            res = run_slab_design({**inp, **off})
+            assert res == ref and "fixed_depth" not in res and "mode" not in res
+    assert run_slab_design(PM52)["D"] == 195 and eng._DIAG.get() is None      # diagnostic switch is never left on
+
+
+@cat("Fixed depth")
+def test_fixed_depth_reproduces_auto_design_at_the_auto_depth():
+    """At the depth the auto-design finds, the fixed-depth solver returns the same schedule (random sweep)."""
+    rng = random.Random(5150)
+    compared = 0
+    for _ in range(400):
+        inp = _random_input(rng)
+        inp.pop("D_min", None)
+        auto = run_slab_design(inp)
+        if auto["status"] != "PASS" or auto["D"] < 80:
+            continue
+        fx = _fixed(inp, auto["D"])
+        assert fx["status"] == "PASS" and fx["fixed_depth"]["all_passed"], inp
+        if fx["phi"] == auto["phi"]:            # (auto may carry a larger bar up from a thinner trial depth)
+            for key in ("D", "dx", "dy", "wu", "moments", "reinf_short", "reinf_long", "reinf_short_top",
+                        "reinf_strips", "punching", "audit"):
+                assert fx.get(key) == auto.get(key), (key, inp)
+            compared += 1
+    assert compared > 100
+
+
+@cat("Fixed depth")
+def test_fixed_depth_tightens_spacing_to_pass_deflection_hand_check():
+    """Ex. 5.2 slab at D = 170 mm: the auto-design needs 195 mm, but spacing 10 mm @ 75 mm c/c lifts kt enough."""
+    r = _fixed(PM52, 170)
+    assert r["status"] == "PASS" and r["D"] == 170 and r["fixed_depth"]["all_passed"]
+    f = r["reinf_short"]
+    assert f["phi"] == 10 and f["spacing"] < f["tightened_from"] and f["spacing"] >= MIN_BAR_SPACING
+    # independent recomputation
+    d = 170 - 30 - 5
+    lx = (4000 + d) / 1000
+    wu = 1.5 * (25 * 0.170 + 1.0) + 1.5 * 4.0
+    _, ast_req, _, s0 = ref_flexure(wu * lx ** 2 / 8, d, 170, 25, 415, 10)
+    assert f["tightened_from"] == s0 and f["Ast_reqd"] == pytest.approx(ast_req, abs=0.01)
+    Ast_prov = 1000 * math.pi * 100 / 4 / f["spacing"]
+    kt, _ = get_kt(100 * Ast_prov / (1000 * d), 0.58 * 415 * ast_req / Ast_prov)
+    assert r["audit"]["ld_prov"] == pytest.approx(lx * 1000 / d, abs=0.01)
+    assert r["audit"]["ld_max"] == pytest.approx(20 * kt, abs=0.02) and r["audit"]["ld_prov"] <= r["audit"]["ld_max"]
+    # one 5 mm step wider would NOT have passed (the solver stops at the first passing spacing)
+    wider = 1000 * math.pi * 100 / 4 / (f["spacing"] + 5)
+    kt_w, _ = get_kt(100 * wider / (1000 * d), 0.58 * 415 * ast_req / wider)
+    assert lx * 1000 / d > 20 * kt_w
+    assert any("tightened" in w for w in r["warnings"])
+
+
+@cat("Fixed depth")
+def test_fixed_depth_failure_reports_every_check_and_suggestions():
+    r = _fixed(PM52, 150)                                   # too thin for deflection even at 75 mm spacing
+    assert r["status"] == "FAIL" and r["mode"] == "fixed"
+    fd = r["fixed_depth"]
+    names = [k["name"] for k in fd["checks"]]
+    assert len(names) == len(set(names)) >= 6               # no early exit: every check is listed
+    kinds = {k["kind"]: k for k in fd["checks"]}
+    assert not kinds["deflection"]["ok"] and kinds["flexure"]["ok"] and kinds["shear"]["ok"]
+    assert kinds["deflection"]["actual"] > kinds["deflection"]["allowable"]
+    assert r["reinf_short"]["spacing"] == MIN_BAR_SPACING and r["reinf_short"]["Ast_prov"] >= r["reinf_short"]["Ast_reqd"]
+    assert fd["auto_design_depth_mm"] == 195 and fd["failed"] == [kinds["deflection"]["name"]]
+    text = " ".join(fd["suggestions"])
+    assert "Deflection control" in text and "concrete grade" in text and "compression reinforcement" in text
+    assert "Fe 415" not in text                             # only suggested when fy = 500
+    assert "Fe 415" in " ".join(_fixed({**PM52, "fy": 500}, 150)["fixed_depth"]["suggestions"])
+
+
+@cat("Fixed depth")
+def test_fixed_depth_flexure_congestion_and_flat_slab_failures():
+    # over-reinforced section: R > R_lim is reported, not hidden
+    r = _fixed({**BASE_ONE_WAY, "lxn": 4500, "w_LL": 6.0, "fy": 250, "phi": 8}, 140)
+    kinds = {k["kind"]: k for k in r["fixed_depth"]["checks"]}
+    assert r["status"] == "FAIL" and not kinds["flexure"]["ok"] and kinds["flexure"]["actual"] > kinds["flexure"]["allowable"]
+    assert "Flexure (R > R_lim)" in " ".join(r["fixed_depth"]["suggestions"])
+    # congestion: a thin, heavily loaded slab cannot get a valid spacing with any bar <= D/8
+    r = _fixed({**BASE_ONE_WAY, "lxn": 4500, "w_LL": 6.0, "fy": 250, "phi": 8}, 120)
+    kinds = {k["kind"]: k for k in r["fixed_depth"]["checks"]}
+    assert not kinds["spacing"]["ok"] and kinds["spacing"]["actual"] < MIN_BAR_SPACING
+    assert "Bar congestion" in " ".join(r["fixed_depth"]["suggestions"])
+    # flat plate: thickness, flexure, deflection and punching all reported together
+    r = _fixed(BASE_FLAT, 150)
+    kinds = {k["kind"]: k for k in r["fixed_depth"]["checks"]}
+    assert r["status"] == "FAIL" and not kinds["thickness"]["ok"] and not kinds["punching"]["ok"]
+    assert kinds["punching"]["allowable"] == pytest.approx(1.5 * r["punching"]["column"]["tau_c2"], abs=1e-3)
+    assert "drop panels or column capitals" in " ".join(r["fixed_depth"]["suggestions"])
+    assert _fixed(BASE_FLAT, 300)["status"] == "PASS"
+
+
+@cat("Fixed depth")
+def test_fixed_depth_bar_selection_and_input_validation():
+    # a bar larger than D/8 is replaced by the best permitted size
+    r = _fixed({**PM52, "phi": 16}, 100)
+    assert r["fixed_depth"]["phi_tried"][0] == 12 and r["phi"] <= 100 / 8
+    # candidates: the user's bar, then larger, then smaller
+    assert _fixed(PM52, 200)["fixed_depth"]["phi_tried"] == [10, 12, 16, 8]
+    for bad in (83, 79, 605, -5, 70.5, "abc"):
+        res = _fixed(PM52, bad)
+        assert res["status"] == "ERROR" and "D_fixed" in res["message"], bad
+    assert any("ignored" in w for w in run_slab_design({**PM52, "D_fixed": 200, "D_min": 250})["warnings"])
+
+
+@cat("Fixed depth")
+def test_fixed_depth_random_sweep_invariants():
+    import slab_engine as eng
+    rng = random.Random(8128)
+    seen = set()
+    for _ in range(1200):
+        inp = _random_input(rng)
+        inp["D_fixed"] = rng.choice(range(80, 605, 5))
+        res = run_slab_design(inp)
+        seen.add(res["status"])
+        assert res["status"] in ("PASS", "FAIL", "INFO", "ERROR"), inp
+        if "fixed_depth" in res:
+            fd = res["fixed_depth"]
+            if "D" in res:
+                assert res["D"] == inp["D_fixed"]
+            if res["status"] == "PASS":
+                assert all(k["ok"] for k in fd["checks"]) and not fd["failed"]
+                a = res["audit"]
+                assert a["ld_prov"] <= a["ld_max"] + 1e-9
+                if res["module"] in ("A", "B"):
+                    assert a["tau_v"] <= a["k_tau_c"] + 1e-9 and a["tau_v"] <= a["tau_max_limit"] + 1e-9
+            else:
+                assert fd["failed"] and fd["suggestions"] and "does not satisfy" in res["message"]
+            import json
+            assert '"flags"' not in json.dumps(res, default=str)          # internal markers never leak out
+    assert {"PASS", "FAIL"} <= seen and eng._DIAG.get() is None
+
+
 # ---------------------------------------------------------------------------
 # Stand-alone accuracy audit
 # ---------------------------------------------------------------------------

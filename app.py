@@ -48,6 +48,7 @@ DEFAULTS: Dict[str, Any] = dict(
     k_c1=400, k_c2=400, k_H=3200, k_nspy=3, k_posx=FLAT_POSITIONS[0], k_posy=FLAT_POSITIONS[0],
     k_aeb=0.0, k_drop=False, k_proj=100, k_xd=1000, k_cap1=0, k_cap2=0, k_offset=0.0, k_lat=False,
     k_wLL=3.0, k_wFF=1.0, k_exp="Moderate", k_fck=25, k_fy=415, k_phi=10, k_phid=8, k_Dmin=0, k_cov=0,
+    k_Dfixed=0,
 )
 
 for _k, _v in DEFAULTS.items():
@@ -169,6 +170,13 @@ def sidebar_inputs() -> Dict[str, Any]:
                                                        step=1.0, key="k_offset")
             inp["lateral_loads"] = st.checkbox("Lateral loads act on this frame", key="k_lat")
 
+    inp["D_fixed"] = sb.number_input(
+        "Desired Slab Thickness D_fixed (mm) \u2014 Optional", min_value=0, max_value=MAX_D, step=5, key="k_Dfixed",
+        help="Leave at 0 for automatic minimum-thickness design. Enter a fixed depth (mm) to design reinforcement "
+             "for a site-restricted slab thickness and audit all IS 456 checks.")
+    if inp["D_fixed"]:
+        sb.caption(f"Fixed-depth mode: D = {inp['D_fixed']} mm. The depth is not changed; every IS 456 check is audited.")
+
     # ---- 3. Loads and materials -----------------------------------------------------------
     sb.subheader("3. Loads (service)")
     inp["w_LL"] = sb.number_input("Live load w_LL (kN/m2)", min_value=0.0, max_value=50.0, step=0.5, key="k_wLL")
@@ -217,8 +225,28 @@ def render_blocks(blocks) -> None:
             st.markdown("\n".join(f"- {x}" for x in content if x))
 
 
+def render_fixed_depth(res: Dict[str, Any]) -> None:
+    """Fixed-depth (site-restricted) audit: every check with actual vs allowable value, then suggestions."""
+    fd = res["fixed_depth"]
+    n = len(fd["checks"])
+    st.subheader(f"Fixed-depth audit at D = {fd['D_fixed']} mm")
+    if fd["failed"]:
+        st.error(f"{len(fd['failed'])} of {n} checks FAIL at this depth. The schedule below is the best one found.")
+    else:
+        st.success(f"All {n} checks PASS at the fixed depth D = {fd['D_fixed']} mm.")
+    st.dataframe(R.fixed_depth_table(res), hide_index=True)
+    if fd.get("phi_selected") is not None and fd.get("phi_tried"):
+        st.caption(f"Bar diameters tried (mm): {', '.join(str(b) for b in fd['phi_tried'])}; "
+                   f"selected: {fd['phi_selected']} mm.")
+    if fd.get("suggestions"):
+        st.markdown("**Suggestions**")
+        st.markdown("\n".join(f"- {x}" for x in fd["suggestions"]))
+
+
 def section_summary(res: Dict[str, Any], inp: Dict[str, Any]) -> None:
     st.header("1. Design summary")
+    if res.get("mode") == "fixed":
+        st.caption(f"Fixed-depth design: the slab thickness is held at D = {res['D']} mm (site restriction).")
     cards = R.build_summary(res, inp)
     cols = st.columns(len(cards))
     for col, (label, value, unit) in zip(cols, cards):
@@ -258,6 +286,9 @@ def section_calculations(res: Dict[str, Any], inp: Dict[str, Any]) -> None:
 
 def section_audit(res: Dict[str, Any]) -> None:
     st.header("2. Safety audit")
+    if res.get("mode") == "fixed":
+        render_fixed_depth(res)
+        st.subheader("Utilisation ratios")
     ut = R.utilisation(res)
     n_ok = sum(u["status"] == R.STATUS_OK for u in ut)
     worst = max(ut, key=lambda u: u["ratio"])
@@ -295,6 +326,10 @@ def section_downloads(res: Dict[str, Any], inp: Dict[str, Any], project: str, nu
     title = f"RC Slab Design - {project}"
     status_line = {"PASS": f"{res.get('classification', '')} - all checks satisfied",
                    "FAIL": "Design failed", "INFO": "Not automated for these inputs", "ERROR": "Input error"}[res["status"]]
+    if R.is_fixed_full(res):
+        D_fx = res["fixed_depth"]["D_fixed"]
+        status_line = (f"{res.get('classification', '')} - all checks satisfied at the fixed depth D = {D_fx} mm"
+                       if res["status"] == "PASS" else f"Fixed depth D = {D_fx} mm - audit FAILED")
     doc = R.build_report(res, inp)
     md = R.to_markdown(doc, title, status_line)
     html = R.to_html(doc, title, status_line)
@@ -326,7 +361,8 @@ def main() -> None:
         st.stop()
 
     status = res["status"]
-    for w in ([] if status == "PASS" else res.get("warnings", [])):
+    show_full = status == "PASS" or R.is_fixed_full(res)      # a failed fixed-depth design still has a full schedule
+    for w in ([] if show_full else res.get("warnings", [])):
         st.warning(w)
 
     if status == "ERROR":
@@ -340,14 +376,18 @@ def main() -> None:
                          hide_index=True)
         if res.get("D_min_C1"):
             st.metric("Indicative minimum thickness (C1 deflection rule)", f"{res['D_min_C1']} mm")
-    elif status == "FAIL":
+    elif status == "FAIL" and not show_full:
         st.error(f"**Design could not be completed.** {res['message']}")
+    elif status == "FAIL":
+        st.error(f"**Fixed-depth audit failed.** {res['message']}")
+    elif res.get("mode") == "fixed":
+        st.success(f"**{res['classification']}** - every check is satisfied at the fixed depth D = {res['D']} mm.")
     else:
         st.success(f"**{res['classification']}** - every check is satisfied.")
         if res["module"] == "C" and res["punching"].get("shear_reinforcement_required"):
             st.warning("Punching shear reinforcement is required at the interior column (see the Safety audit section).")
 
-    if status == "PASS":
+    if show_full:
         section_summary(res, inp)
         section_audit(res)
         section_calculations(res, inp)

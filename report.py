@@ -76,7 +76,9 @@ def _df(rows: List[Optional[Dict[str, Any]]]) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 def build_summary(res: Dict[str, Any], inp: Dict[str, Any]) -> List[Tuple[str, str, str]]:
     """[(label, value, unit-or-help)] for the metric cards of a PASS result."""
-    out: List[Tuple[str, str, str]] = [("Overall depth D", fmt(res["D"]), "mm")]
+    fixed = res.get("mode") == "fixed"
+    out: List[Tuple[str, str, str]] = [("Fixed depth D" if fixed else "Overall depth D", fmt(res["D"]),
+                                        "mm (site-restricted)" if fixed else "mm")]
     if res["module"] == "C":
         out.append(("Effective depth d (x / y)", f"{fmt(res['dx'], 0)} / {fmt(res['dy'], 0)}", "mm"))
     elif res.get("dy") is not None:
@@ -221,6 +223,49 @@ MOMENT_LABELS = {
     "Muy_pos": "Muy, sagging (long span)", "Muy_neg": "Muy, hogging at continuous edge (long span)",
 }
 
+# ---------------------------------------------------------------------------
+# Fixed-depth (site-restricted) audit
+# ---------------------------------------------------------------------------
+def is_fixed_full(res: Dict[str, Any]) -> bool:
+    """True for a fixed-depth result that carries a complete design (PASS, or FAIL with a full schedule)."""
+    return bool(res.get("mode") == "fixed" and res.get("module") and res.get("audit") and res.get("fixed_depth"))
+
+
+def _short(x: Any) -> str:
+    """Up to 3 decimals, trailing zeros removed."""
+    if isinstance(x, (int, float)) and not isinstance(x, bool):
+        return f"{x:,.3f}".rstrip("0").rstrip(".")
+    return str(x)
+
+
+def fixed_depth_table(res: Dict[str, Any]) -> pd.DataFrame:
+    """One row per limit-state check: actual value, requirement, PASS / FAIL."""
+    rows = []
+    for k in (res.get("fixed_depth") or {}).get("checks", []):
+        unit = f" {k['unit']}" if k.get("unit") not in (None, "", "-") else ""
+        rows.append({"Check": k["name"], "Actual": f"{_short(k['actual'])}{unit}",
+                     "Requirement": f"{k['relation']} {_short(k['allowable'])}{unit}",
+                     "Result": "PASS" if k["ok"] else "FAIL", "Note": k.get("note", "")})
+    return pd.DataFrame(rows)
+
+
+def fixed_depth_blocks(res: Dict[str, Any]) -> List[Block]:
+    fd = res["fixed_depth"]
+    blocks: List[Block] = []
+    if fd.get("checks"):
+        n_fail = len(fd.get("failed", []))
+        blocks.append(("p", (f"**{n_fail} of {len(fd['checks'])} checks FAIL** at the fixed depth D = {fd['D_fixed']} mm."
+                             if n_fail else f"**All {len(fd['checks'])} checks PASS** at the fixed depth D = {fd['D_fixed']} mm.")))
+        blocks.append(("table", fixed_depth_table(res)))
+        if fd.get("phi_tried"):
+            blocks.append(("p", f"Bar diameters tried (mm): {', '.join(str(b) for b in fd['phi_tried'])}; "
+                                f"selected: {fd.get('phi_selected')} mm."))
+    if fd.get("suggestions"):
+        blocks.append(("p", "**Suggestions**"))
+        blocks.append(("list", fd["suggestions"]))
+    return blocks
+
+
 INPUT_LABELS = [
     ("support_type", "Support system"), ("boundary_type", "Boundary condition"),
     ("lxn", "Shorter clear span l_xn (mm)"), ("lyn", "Longer clear span l_yn (mm)"),
@@ -238,6 +283,7 @@ INPUT_LABELS = [
     ("exposure", "Exposure condition"), ("fck", "Concrete grade requested fck (MPa)"), ("fy", "Steel grade fy (MPa)"),
     ("phi", "Main bar diameter requested (mm)"), ("phi_dist", "Distributor bar diameter (mm)"),
     ("D_min", "Minimum overall depth (mm) [override]"), ("cover_override", "Cover override (mm) [override]"),
+    ("D_fixed", "Desired slab thickness D_fixed (mm) [fixed-depth design]"),
 ]
 
 
@@ -245,7 +291,7 @@ def inputs_table(inp: Dict[str, Any]) -> pd.DataFrame:
     rows = []
     for key, label in INPUT_LABELS:
         v = inp.get(key)
-        if v is None or (key in ("D_min", "cover_override", "drop_projection", "xd", "cap_c1", "cap_c2", "alpha_edge_beam",
+        if v is None or (key in ("D_min", "D_fixed", "cover_override", "drop_projection", "xd", "cap_c1", "cap_c2", "alpha_edge_beam",
                                  "column_offset_pct", "beam_depth", "alpha_bm") and not v):
             continue
         rows.append({"Input": label, "Value": fmt(v) if not isinstance(v, str) else v})
@@ -498,7 +544,8 @@ def build_report(res: Dict[str, Any], inp: Dict[str, Any], title: str = "RC Slab
     """Full report document for any result status."""
     secs: List[Section] = [{"title": "Inputs", "blocks": [("table", inputs_table(inp))]}]
     status = res["status"]
-    if status != "PASS":
+    fixed_full = is_fixed_full(res)
+    if status != "PASS" and not fixed_full:
         label = {"ERROR": "Input error", "FAIL": "Design failed", "INFO": "Not automated"}.get(status, status)
         blocks: List[Block] = [("p", res.get("message", ""))]
         if res.get("ddm_conditions"):
@@ -508,15 +555,22 @@ def build_report(res: Dict[str, Any], inp: Dict[str, Any], title: str = "RC Slab
             blocks.append(("list", res["warnings"]))
         secs.append({"title": label, "blocks": blocks})
         return secs
-    secs.append({"title": "Result", "blocks": [
-        ("p", f"**{res['classification']}** - all checks satisfied. Overall depth **D = {res['D']} mm**, "
-              f"factored load **wu = {fmt(res['wu'])} kN/m2**."),
-        ("table", reinforcement_table(res))]})
+    if fixed_full:
+        verdict = ("all checks satisfied at the fixed depth" if status == "PASS"
+                   else "**FAILS the audit at the fixed depth** (best schedule found is shown; see the fixed-depth audit)")
+        head = (f"**{res['classification']}** - {verdict} **D = {res['D']} mm**, "
+                f"factored load **wu = {fmt(res['wu'])} kN/m2**.")
+    else:
+        head = (f"**{res['classification']}** - all checks satisfied. Overall depth **D = {res['D']} mm**, "
+                f"factored load **wu = {fmt(res['wu'])} kN/m2**.")
+    secs.append({"title": "Result", "blocks": [("p", head), ("table", reinforcement_table(res))]})
     secs += build_calculations(res, inp)
     ut = utilisation(res)
     secs.append({"title": "Safety audit", "blocks": [("table", pd.DataFrame([
         {"Check": u["check"], "Demand": fmt(u["demand"], 3), "Capacity": fmt(u["capacity"], 3),
          "Ratio": fmt(u["ratio"], 3), "Status": u["status"], "Basis": u["rule"]} for u in ut]))]})
+    if fixed_full:
+        secs.append({"title": "Fixed-depth audit", "blocks": fixed_depth_blocks(res)})
     extra: List[Block] = []
     if res.get("warnings"):
         extra.append(("p", "**Warnings**"))

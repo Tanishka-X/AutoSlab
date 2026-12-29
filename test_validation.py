@@ -958,6 +958,43 @@ def test_fixed_depth_random_sweep_invariants():
     assert {"PASS", "FAIL"} <= seen and eng._DIAG.get() is None
 
 
+@cat("Dashboard")
+def test_dashboard_fixed_depth_input_report_and_app():
+    """The D_fixed input is wired through; PASS and FAIL fixed-depth results render and appear in the report."""
+    import os
+    import report as R
+    from streamlit.testing.v1 import AppTest
+    rng = random.Random(77)
+    full = 0
+    for _ in range(300):
+        inp = _random_input(rng)
+        inp["D_fixed"] = rng.choice(range(80, 605, 5))
+        res = run_slab_design(inp)
+        doc = R.build_report(res, inp)
+        md, html = R.to_markdown(doc, "T", "s"), R.to_html(doc, "T", "s")
+        assert "| nan |" not in md and html.startswith("<!doctype html>")
+        if R.is_fixed_full(res):
+            full += 1
+            assert "Fixed-depth audit" in md and R.utilisation(res) and not R.fixed_depth_table(res).empty
+            assert R.build_summary(res, inp)[0][0] == "Fixed depth D"
+    assert full > 100
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py")
+    at = AppTest.from_file(path, default_timeout=60)
+    at.session_state["k_support"] = SUPPORT_TWO_EDGES
+    at.session_state["k_bound_two"] = "Simply Supported"
+    at.session_state["k_lxn"], at.session_state["k_wLL"], at.session_state["k_Dfixed"] = 4000, 4.0, 200
+    at.run()
+    assert not at.exception and len(at.success) == 2 and not at.error                    # banner + fixed-depth audit
+    at.session_state["k_Dfixed"] = 150
+    at.run()
+    assert not at.exception and len(at.error) == 2 and len(at.get("download_button")) == 3
+    assert "Fixed-depth audit failed" in at.error[0].value
+    at.session_state["k_Dfixed"] = 0                                                      # back to the auto-design flow
+    at.run()
+    assert not at.exception and len(at.success) == 1 and not at.error
+    assert [h.value for h in at.header][:3] == ["1. Design summary", "2. Safety audit", "3. Step-by-step calculations"]
+
+
 # ---------------------------------------------------------------------------
 # Stand-alone accuracy audit
 # ---------------------------------------------------------------------------

@@ -10,7 +10,11 @@ Layout
 * Sidebar : project name, then the inputs.  The inputs are dynamic: only the fields that matter for
             the chosen support system are shown.
 * Main    : status banner, then one continuous design report - headline metrics, reinforcement
-            schedule, safety audit, step-by-step calculations, warnings and notes, downloads.
+            schedule, safety audit, step-by-step calculations (each step with its collapsible IS 456 clause),
+            the reinforcement detailing drawing, warnings and notes, and the .pdf / .txt downloads.
+
+Inputs set to "Auto" (0) are chosen by the engine; any explicit value is LOCKED and never changed.
+Every governing Demand/Capacity ratio is held at 0.90 or below (10 % site reserve).
 
 The design is recomputed on every change (the engine takes milliseconds).  All numbers come from
 ``slab_engine.run_slab_design``; ``report.py`` only formats them.
@@ -20,16 +24,17 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import streamlit as st
 
+import drawing as DW
 import report as R
 from slab_engine import (
     FLAT_PANEL_POSITIONS, SUPPORT_COLUMN, SUPPORT_FLEX_BEAM, SUPPORT_TWO_EDGES, SUPPORT_WALL,
     BOUNDARY_ONE_WAY, run_slab_design,
 )
-from tables import EXPOSURE_RULES, MAX_D, PANEL_BOUNDARIES
+from tables import EXPOSURE_RULES, IS456_CLAUSES, MAX_D, PANEL_BOUNDARIES, clause_label
 
 st.set_page_config(page_title="RC Slab Design Dashboard", page_icon=":building_construction:", layout="wide")
 
@@ -47,7 +52,8 @@ DEFAULTS: Dict[str, Any] = dict(
     k_beamD=0, k_alphabm=0.0,
     k_c1=400, k_c2=400, k_H=3200, k_nspy=3, k_posx=FLAT_POSITIONS[0], k_posy=FLAT_POSITIONS[0],
     k_aeb=0.0, k_drop=False, k_proj=100, k_xd=1000, k_cap1=0, k_cap2=0, k_offset=0.0, k_lat=False,
-    k_wLL=3.0, k_wFF=1.0, k_exp="Moderate", k_fck=25, k_fy=415, k_phi=10, k_phid=8, k_Dmin=0, k_cov=0,
+    k_wLL=3.0, k_wFF=1.0, k_exp="Moderate", k_fck="Auto", k_fy="Auto", k_phibot="Auto", k_phitop="Auto",
+    k_phidist="Auto", k_sfixed=0, k_Dmin=0, k_cov=0,
     k_Dfixed=0,
 )
 
@@ -171,11 +177,11 @@ def sidebar_inputs() -> Dict[str, Any]:
             inp["lateral_loads"] = st.checkbox("Lateral loads act on this frame", key="k_lat")
 
     inp["D_fixed"] = sb.number_input(
-        "Desired Slab Thickness D_fixed (mm) \u2014 Optional", min_value=0, max_value=MAX_D, step=5, key="k_Dfixed",
-        help="Leave at 0 for automatic minimum-thickness design. Enter a fixed depth (mm) to design reinforcement "
-             "for a site-restricted slab thickness and audit all IS 456 checks.")
+        "Desired Slab Thickness D_fixed (mm) \u2014 0 = Auto", min_value=0, max_value=MAX_D, step=5, key="k_Dfixed",
+        help="0 = Auto: the engine finds the minimum thickness. An entered depth is LOCKED: reinforcement is "
+             "designed for it and every IS 456 check is audited (U <= 0.90 PASS, 0.90-1.00 Low Margin, > 1.00 FAIL).")
     if inp["D_fixed"]:
-        sb.caption(f"Fixed-depth mode: D = {inp['D_fixed']} mm. The depth is not changed; every IS 456 check is audited.")
+        sb.caption(f"Fixed-depth mode: D = {inp['D_fixed']} mm is locked; every IS 456 check is audited.")
 
     # ---- 3. Loads and materials -----------------------------------------------------------
     sb.subheader("3. Loads (service)")
@@ -185,13 +191,23 @@ def sidebar_inputs() -> Dict[str, Any]:
     sb.subheader("4. Materials")
     inp["exposure"] = sb.selectbox("Exposure condition", list(EXPOSURE_RULES), key="k_exp",
                                    help="Sets the minimum concrete grade and nominal cover (IS 456 Tables 5 and 16). "
-                                        "A lower grade than the minimum is upgraded automatically.")
+                                        "Auto grade = that minimum; an explicit grade below it is a FAIL (Cl. 8.2.4).")
     m1, m2 = sb.columns(2)
-    inp["fck"] = m1.selectbox("Concrete fck (MPa)", [20, 25, 30, 35, 40], key="k_fck")
-    inp["fy"] = m2.selectbox("Steel fy (MPa)", [250, 415, 500], key="k_fy")
-    b1, b2 = sb.columns(2)
-    inp["phi"] = b1.selectbox("Main bar (mm)", [8, 10, 12, 16], key="k_phi")
-    inp["phi_dist"] = b2.selectbox("Distributor (mm)", [8, 10, 12, 16], key="k_phid")
+    inp["fck"] = m1.selectbox("Concrete fck (MPa)", ["Auto", 20, 25, 30, 35, 40], key="k_fck",
+                              help="Auto = minimum grade for the exposure (stepped up only for a fixed depth when "
+                                   "flexure / shear / punching need it). An explicit grade is locked.")
+    inp["fy"] = m2.selectbox("Steel fy (MPa)", ["Auto", 250, 415, 500], key="k_fy",
+                             help="Auto = Fe 415. An explicit grade is locked.")
+    sb.caption("Bar diameters (Auto starts at 10 mm / 8 mm distribution and steps up only if spacing < 75 mm; "
+               "an explicit size is locked and must satisfy phi <= D/8).")
+    b1, b2, b3 = sb.columns(3)
+    inp["phi_bot"] = b1.selectbox("Bottom (mm)", ["Auto", 8, 10, 12, 16], key="k_phibot")
+    inp["phi_top"] = b2.selectbox("Top (mm)", ["Auto", 8, 10, 12, 16], key="k_phitop")
+    inp["phi_dist"] = b3.selectbox("Distrib. (mm)", ["Auto", 8, 10, 12, 16], key="k_phidist")
+    inp["s_fixed"] = sb.number_input(
+        "Main-bar spacing s_fixed (mm) \u2014 0 = Auto", min_value=0, max_value=300, step=5, key="k_sfixed",
+        help="0 = Auto (rounded down to 25 mm multiples, 75-300 mm). An entered spacing is locked and audited for "
+             "steel utilisation, deflection and s <= min(3d, 300 mm).")
 
     with sb.expander("Advanced overrides"):
         st.caption("Leave at 0 for a fully automatic design.")
@@ -200,6 +216,9 @@ def sidebar_inputs() -> Dict[str, Any]:
         inp["cover_override"] = st.number_input("Nominal cover override (mm)", min_value=0, max_value=75, step=5, key="k_cov",
                                                 help="Replaces the cover from the exposure table (for example 20 mm "
                                                      "instead of the 15 mm allowed for mild exposure with bars < 12 mm).")
+    for k in ("fck", "fy", "phi_bot", "phi_top", "phi_dist"):          # "Auto" -> 0 (engine convention)
+        if inp[k] == "Auto":
+            inp[k] = 0
     inp = {k: (float(v) if isinstance(v, float) else (int(v) if isinstance(v, (int,)) and not isinstance(v, bool) else v))
            for k, v in inp.items()}
     inp["_project"] = project
@@ -209,7 +228,7 @@ def sidebar_inputs() -> Dict[str, Any]:
 # --------------------------------------------------------------------------------------------
 # Rendering helpers
 # --------------------------------------------------------------------------------------------
-STATUS_COLOUR = {R.STATUS_OK: "green", R.STATUS_REINF: "orange", R.STATUS_FAIL: "red"}
+STATUS_COLOUR = {R.STATUS_OK: "green", R.STATUS_REINF: "orange", R.STATUS_LOW: "orange", R.STATUS_FAIL: "red"}
 
 
 def render_blocks(blocks) -> None:
@@ -232,8 +251,11 @@ def render_fixed_depth(res: Dict[str, Any]) -> None:
     st.subheader(f"Fixed-depth audit at D = {fd['D_fixed']} mm")
     if fd["failed"]:
         st.error(f"{len(fd['failed'])} of {n} checks FAIL at this depth. The schedule below is the best one found.")
+    elif fd.get("low_margin"):
+        st.warning(f"**{res.get('verdict')}**: {len(fd['low_margin'])} of {n} checks have 0.90 < U <= 1.00 "
+                   f"({'; '.join(fd['low_margin'])}). They satisfy IS 456 but not the 10 % site reserve.")
     else:
-        st.success(f"All {n} checks PASS at the fixed depth D = {fd['D_fixed']} mm.")
+        st.success(f"All {n} checks PASS (U <= 0.90) at the fixed depth D = {fd['D_fixed']} mm.")
     st.dataframe(R.fixed_depth_table(res), hide_index=True)
     if fd.get("phi_selected") is not None and fd.get("phi_tried"):
         st.caption(f"Bar diameters tried (mm): {', '.join(str(b) for b in fd['phi_tried'])}; "
@@ -273,6 +295,12 @@ def section_summary(res: Dict[str, Any], inp: Dict[str, Any]) -> None:
         st.markdown(e)
     if res.get("classification"):
         st.caption(f"Classification: {res['classification']}")
+    lk = res.get("locks") or {}
+    if lk:
+        st.caption("Inputs: " + ";  ".join(f"{k} = {v}" for k, v in lk.items())
+                   + f".  Used: M{res['fck_used']}, Fe {res.get('fy_used')}, bars bottom {res.get('phi_bot')} mm"
+                   + (f", top {res.get('phi_top')} mm" if res.get("phi_top") else "")
+                   + (f", distribution {res.get('phi_dist')} mm" if res.get("phi_dist") else "") + ".")
 
 
 def section_calculations(res: Dict[str, Any], inp: Dict[str, Any]) -> None:
@@ -282,6 +310,9 @@ def section_calculations(res: Dict[str, Any], inp: Dict[str, Any]) -> None:
     for sec in R.build_calculations(res, inp):
         st.subheader(sec["title"])
         render_blocks(sec["blocks"])
+        for key in sec.get("clauses", []):
+            with st.expander(clause_label(key)):
+                st.markdown(IS456_CLAUSES[key]["body"])
 
 
 def section_audit(res: Dict[str, Any]) -> None:
@@ -304,7 +335,8 @@ def section_audit(res: Dict[str, Any]) -> None:
         a.markdown(f"**{u['check']}**  \n<small>{u['rule']}</small>", unsafe_allow_html=True)
         b.progress(min(u["ratio"], 1.0), text=f"{u['demand']:.3f} / {u['capacity']:.3f} {u['unit']}  (ratio {u['ratio']:.2f})")
         c.markdown(f":{STATUS_COLOUR[u['status']]}[**{u['status']}**]")
-    st.caption("A ratio <= 1.00 is acceptable. For punching shear a ratio between 1.00 and 1.50 is allowed with shear reinforcement.")
+    st.caption("Utilisation U = demand / capacity. U <= 0.90 is OK (10 % site reserve); 0.90 < U <= 1.00 is LOW MARGIN "
+               "(passes IS 456, no reserve); U > 1.00 fails. Punching: U = tau_v2 / tau_c2 <= 0.90, or <= 1.35 with closed stirrups.")
 
 
 def safe_name(text: str) -> str:
@@ -314,33 +346,67 @@ def safe_name(text: str) -> str:
 def section_notes(res: Dict[str, Any]) -> None:
     if not (res.get("warnings") or res.get("notes")):
         return
-    st.header("4. Warnings and engineering notes")
+    st.header("5. Warnings and engineering notes")
     for w in res.get("warnings", []):
         st.warning(w)
     for n in res.get("notes", []) or []:
         st.markdown(f"- {n}")
 
 
-def section_downloads(res: Dict[str, Any], inp: Dict[str, Any], project: str, number: str = "5") -> None:
+@st.cache_data(show_spinner=False, max_entries=24)
+def drawing_png(res: Dict[str, Any], inp: Dict[str, Any], dpi: int = 130) -> Optional[bytes]:
+    """Detailing sheet as PNG bytes (cached per design); None when the case has no drawing (e.g. flat slabs)."""
+    if not DW.can_draw(res):
+        return None
+    return DW.detailing_image_bytes(res, inp, "png", dpi)
+
+
+@st.cache_data(show_spinner=False, max_entries=24)
+def report_pdf(res: Dict[str, Any], inp: Dict[str, Any], title: str, status_line: str) -> bytes:
+    return R.to_pdf(R.build_report(res, inp), title, status_line, drawing_png(res, inp))
+
+
+def section_drawing(res: Dict[str, Any], inp: Dict[str, Any]) -> None:
+    st.header("4. Reinforcement detailing drawing")
+    png = drawing_png(res, inp)
+    if png is None:
+        st.info("A detailing drawing is produced for one-way and two-way slabs (Modules A and B). "
+                "Flat plate / flat slab strip detailing is given in the reinforcement schedule.")
+        return
+    st.image(png,
+             caption="Plan, Section 1-1 and Section 2-2 (IS 456 Cl. 26.2.3.1, 26.2.3.3, 26.2.3.4; SP 34).")
+    g = DW.curtailment_geometry(res, inp)
+    st.caption(f"Ld/3 into the support = {g['Ld_third']:.0f} mm;  bars extend beyond the theoretical cut-off by "
+               f"max(d, 12 phi) = {g['extension_beyond_cutoff']:.0f} mm;  P/2 spacing = {g['s_alt']} mm.")
+
+
+def section_downloads(res: Dict[str, Any], inp: Dict[str, Any], project: str, number: str = "6") -> None:
     st.header(f"{number}. Download the report")
     title = f"RC Slab Design - {project}"
-    status_line = {"PASS": f"{res.get('classification', '')} - all checks satisfied",
+    status_line = {"PASS": f"{res.get('classification', '')} - all checks satisfied (U <= 0.90)",
                    "FAIL": "Design failed", "INFO": "Not automated for these inputs", "ERROR": "Input error"}[res["status"]]
+    if res["status"] == "PASS" and res.get("verdict") not in (None, "PASS"):
+        status_line = f"{res.get('classification', '')} - {res['verdict']}"
     if R.is_fixed_full(res):
         D_fx = res["fixed_depth"]["D_fixed"]
-        status_line = (f"{res.get('classification', '')} - all checks satisfied at the fixed depth D = {D_fx} mm"
+        status_line = (f"{res.get('classification', '')} - {res.get('verdict', 'PASS')} at the fixed depth D = {D_fx} mm"
                        if res["status"] == "PASS" else f"Fixed depth D = {D_fx} mm - audit FAILED")
     doc = R.build_report(res, inp)
-    md = R.to_markdown(doc, title, status_line)
-    html = R.to_html(doc, title, status_line)
+    txt = R.to_text(doc, title, status_line)
     fname = safe_name(project)
     c1, c2, c3 = st.columns(3)
-    c1.download_button("Download report (HTML, printable)", html, file_name=f"{fname}_calc_report.html", mime="text/html")
-    c2.download_button("Download report (Markdown)", md, file_name=f"{fname}_calc_report.md", mime="text/markdown")
+    try:
+        pdf = report_pdf(res, inp, title, status_line)
+    except Exception as exc:                                              # noqa: BLE001 - keep the page alive
+        st.warning(f"The PDF could not be generated ({type(exc).__name__}: {exc}); the .txt report is still available.")
+        pdf = b""
+    c1.download_button("Download report (PDF)", pdf, file_name=f"{fname}_calc_report.pdf", mime="application/pdf",
+                       disabled=not pdf)
+    c2.download_button("Download report (TXT)", txt, file_name=f"{fname}_calc_report.txt", mime="text/plain")
     c3.download_button("Download raw results (JSON)", json.dumps({"inputs": {k: v for k, v in inp.items() if not k.startswith("_")},
                                                                   "result": res}, indent=2, default=str),
                        file_name=f"{fname}_results.json", mime="application/json")
-    st.caption("Open the HTML file in a browser and use Print > Save as PDF for a PDF copy.")
+    st.caption("The PDF contains the calculations, the IS 456 clauses and (for one-way / two-way slabs) the detailing drawing.")
 
 
 # --------------------------------------------------------------------------------------------
@@ -380,10 +446,13 @@ def main() -> None:
         st.error(f"**Design could not be completed.** {res['message']}")
     elif status == "FAIL":
         st.error(f"**Fixed-depth audit failed.** {res['message']}")
+    elif res.get("verdict") not in (None, "PASS"):
+        st.warning(f"**{res['classification']}** - **{res['verdict']}** at D = {res['D']} mm. Every IS 456 check passes, "
+                   "but some utilisations are between 0.90 and 1.00 (see the Safety audit).")
     elif res.get("mode") == "fixed":
-        st.success(f"**{res['classification']}** - every check is satisfied at the fixed depth D = {res['D']} mm.")
+        st.success(f"**{res['classification']}** - every check is satisfied (U <= 0.90) at the fixed depth D = {res['D']} mm.")
     else:
-        st.success(f"**{res['classification']}** - every check is satisfied.")
+        st.success(f"**{res['classification']}** - every check is satisfied (every utilisation <= 0.90).")
         if res["module"] == "C" and res["punching"].get("shear_reinforcement_required"):
             st.warning("Punching shear reinforcement is required at the interior column (see the Safety audit section).")
 
@@ -391,6 +460,7 @@ def main() -> None:
         section_summary(res, inp)
         section_audit(res)
         section_calculations(res, inp)
+        section_drawing(res, inp)
         section_notes(res)
         section_downloads(res, inp, project)
     else:

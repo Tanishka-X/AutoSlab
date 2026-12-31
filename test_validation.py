@@ -1163,6 +1163,63 @@ def test_locked_spacing_is_audited_not_changed():
 
 
 @cat("Locking")
+def test_per_group_spacing_inputs_one_way():
+    base = dict(lxn=4000, lyn=9000, boundary_type="Continuous", n_spans=3, **AUTO)
+    r = one_way(**{**base, "s_bot_short": 125, "s_top_short": 150, "s_dist": 200})
+    assert r["status"] == "PASS"
+    assert (r["reinf_short"]["spacing"], r["reinf_short"]["s_locked"]) == (125, True)
+    assert (r["reinf_short_top"]["spacing"], r["reinf_short_top"]["s_locked"]) == (150, True)
+    assert r["reinf_dist"]["spacing"] == 200 and r["reinf_dist"]["s_locked"]
+    assert r["reinf_dist"]["Ast_prov"] >= r["reinf_dist"]["Ast_reqd"] - 1e-6
+    assert r["reinf_short"]["Ast_prov"] >= r["reinf_short"]["Ast_reqd"] / 0.90 - 1e-6
+    assert r["locks"]["s_dist"] == 200 and r["locks"]["s_bot_long"] == "Auto"
+    # only the bottom group locked: the top group stays automatic (multiple of 25)
+    r2 = one_way(**{**base, "s_bot_short": 100})
+    assert r2["reinf_short"]["spacing"] == 100 and not r2["reinf_short_top"].get("s_locked")
+    assert r2["reinf_short_top"]["spacing"] % 25 == 0
+    # the general s_fixed still locks every flexural group, an own input overrides it
+    r3 = one_way(**{**base, "s_fixed": 100, "s_top_short": 125})
+    assert r3["reinf_short"]["spacing"] == 100 and r3["reinf_short_top"]["spacing"] == 125
+    # a locked distribution spacing larger than the area allows gets a bigger bar (never a wider spacing)
+    r4 = one_way(**{**base, "s_dist": 300})
+    assert r4["status"] == "PASS" and r4["reinf_dist"]["spacing"] == 300
+    assert r4["reinf_dist"]["Ast_prov"] >= r4["reinf_dist"]["Ast_reqd"] - 1e-6
+    # fixed depth: audit reports the locked distribution spacing
+    fx = one_way(lxn=4000, lyn=9000, D_fixed=200, **{**AUTO, "s_dist": 300})
+    assert fx["reinf_dist"]["spacing"] == 300
+    assert "spacing_cap" in {k["kind"] for k in fx["fixed_depth"]["checks"]}
+    for key in ("s_bot_short", "s_bot_long", "s_top_short", "s_top_long", "s_dist"):
+        for bad in (60, 310, 102, -5, "x"):
+            assert one_way(**{key: bad})["status"] == "ERROR", (key, bad)
+        assert one_way(**{key: 0})["status"] == "PASS" and one_way(**{key: ""})["status"] == "PASS"
+        assert one_way(**{key: "Auto"})["status"] == "PASS"
+
+
+@cat("Locking")
+def test_per_group_spacing_inputs_two_way():
+    r = two_way(**{**AUTO, "s_bot_short": 125, "s_bot_long": 150, "s_top_short": 100, "s_top_long": 125})
+    assert r["status"] == "PASS"
+    assert r["reinf_short"]["spacing"] == 125 and r["reinf_long"]["spacing"] == 150
+    for k in ("reinf_short", "reinf_long"):
+        f = r[k]
+        assert f["s_locked"] and f["Ast_prov"] >= f["Ast_reqd"] / 0.90 - 1e-6
+    import report as R
+    sch = R.slab_schedule(r)
+    assert "@ 125 C/C" in sch["Main bottom - short span"][0] and "@ 150 C/C" in sch["Main bottom - long span"][0]
+    # restrained panel with discontinuous edges: the extra-top groups follow the locked top spacings
+    rr = run_slab_design(dict(BASE_ONE_WAY, support_type=SUPPORT_WALL, boundary_type=list(PANEL_BOUNDARIES)[3],
+                              lxn=4000, lyn=5000, corner_restrained=True,
+                              **{**AUTO, "s_top_short": 125, "s_top_long": 150}))
+    assert rr["status"] == "PASS"
+    d = rr["discontinuous_edge_top"]
+    assert d["short_span_bars_at_long_edges"]["spacing"] == 125 and d["long_span_bars_at_short_edges"]["spacing"] == 150
+    t = R.slab_schedule(rr)
+    assert "@ 125 C/C" in t["Extra top - short span"][0] and "@ 150 C/C" in t["Extra top - long span"][0]
+    wide = two_way(**{**AUTO, "s_bot_long": 300})
+    assert wide["status"] == "FAIL" or wide["reinf_long"]["spacing"] == 300
+
+
+@cat("Locking")
 def test_locked_phi_above_d_over_8_fails_in_fixed_mode_never_changed():
     r = one_way(lxn=3000, phi=16, phi_dist=8, D_fixed=100)
     kinds = {k["kind"]: k for k in r["fixed_depth"]["checks"]}
@@ -1293,7 +1350,8 @@ def test_dashboard_auto_lock_inputs_clauses_downloads():
     assert not at.exception and len(at.error) >= 1 and "Table 5" in at.error[0].value
     at.session_state["k_fck"] = "Auto"
     at.session_state["k_phibot"] = 12
-    at.session_state["k_sfixed"] = 100
+    at.session_state["k_sbotshort"] = 100
+    at.session_state["k_sdist"] = 200
     at.run()
     assert not at.exception and not at.error
 

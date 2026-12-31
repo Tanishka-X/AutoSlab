@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
-from slab_engine import MAX_UTIL, PUNCH_STIRRUP_UTIL, VERDICT_LOW_MARGIN
+from slab_engine import MAX_UTIL, VERDICT_LOW_MARGIN
 from tables import IS456_CLAUSE_STEPS, IS456_CLAUSES, clause_label
 
 Block = Tuple[str, Any]
@@ -103,59 +103,74 @@ def build_summary(res: Dict[str, Any], inp: Dict[str, Any]) -> List[Tuple[str, s
     return out
 
 
-def reinforcement_table(res: Dict[str, Any]) -> pd.DataFrame:
-    """Reinforcement schedule for any module (one row per layer / strip)."""
-    rows: List[Optional[Dict[str, Any]]] = []
+def _bars_hash(f: Optional[Dict[str, Any]]) -> str:
+    """'#10 @ 150 C/C' (schedule style) or an em dash."""
+    return "\u2014" if not f else f"#{f['phi']} @ {int(f['spacing'])} C/C"
+
+
+def _heavier(a: Optional[Dict[str, Any]], b: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Of two top-steel layers keep the one with more steel (a continuous-edge layer vs a discontinuous-edge layer)."""
+    if a and b:
+        return a if a["Ast_prov"] >= b["Ast_prov"] else b
+    return a or b
+
+
+def slab_schedule(res: Dict[str, Any], mark: Optional[str] = None) -> pd.DataFrame:
+    """
+    One-row reinforcement schedule for a one-way / two-way slab (the site format):
+    mark, thickness, main bottom (short / long), extra top over support (short / long), distribution and - only
+    when needed - the corner torsion mesh.  The middle-strip bars are quoted for the whole width (edge strips
+    are not separated; this is conservative because the edge strips need only minimum steel).
+    """
     mod = res["module"]
+    mark = (str(mark).strip() if mark else "") or "S1"
     if mod == "A":
-        cant = "Cantilever" in res["classification"]
-        if res.get("reinf_short"):
-            rows.append(_strip(res["reinf_short"], "Main bars, bottom (end span)" if not cant else "Main bars, bottom"))
-        if res.get("reinf_short_top"):
-            rows.append(_strip(res["reinf_short_top"], "Main bars, top (support)"))
-        d = res.get("reinf_dist")
-        if d:
-            rows.append({"Location": "Distribution bars", "Mu (kN.m/m)": None, "d (mm)": None,
-                         "Ast,reqd (mm2/m)": d["Ast_reqd"], "Bars": bars(d),
-                         "Ast,prov (mm2/m)": d["Ast_prov"], "pt,prov (%)": None})
-    elif mod == "B":
-        rows += [_strip(res.get("reinf_short"), "Short span, bottom (middle strip)"),
-                 _strip(res.get("reinf_long"), "Long span, bottom (middle strip)"),
-                 _strip(res.get("reinf_short_top"), "Short span, top (continuous edge)"),
-                 _strip(res.get("reinf_long_top"), "Long span, top (continuous edge)")]
-        for key, label in (("short_span_bars", "Short span, bottom (edge strip)"),
-                           ("long_span_bars", "Long span, bottom (edge strip)")):
-            g = (res.get("edge_strips") or {}).get(key)
-            if g:
-                rows.append(_ext(g, f"{label}, width {g['edge_strip_width_mm']} mm"))
-        for key, label in (("short_span_bars_at_long_edges", "Top steel at discontinuous long edges"),
-                           ("long_span_bars_at_short_edges", "Top steel at discontinuous short edges")):
-            g = (res.get("discontinuous_edge_top") or {}).get(key)
-            if g:
-                rows.append(_ext(g, f"{label} (extent {g['extent_mm']} mm)"))
-        det = (res.get("torsion_mesh") or {}).get("details") or {}
-        for key, label in (("discontinuous", "Torsion mesh, corner with 2 discontinuous edges"),
-                           ("mixed", "Torsion mesh, corner with 1 discontinuous edge")):
-            g = det.get(key)
-            if g:
-                z = res["torsion_mesh"]["mesh_zone_size_mm"]
-                rows.append(_ext(g, f"{label}: 4 layers over {z} x {z} mm"))
-        d = res.get("reinf_dist")
-        if d:
-            rows.append(_ext(d, "Distribution bars"))
+        row = {"Nomenclature": mark, "Thickness D (mm)": res["D"],
+               "Main bottom - short span": _bars_hash(res.get("reinf_short")),
+               "Main bottom - long span": "\u2014",
+               "Extra top - short span": _bars_hash(res.get("reinf_short_top")),
+               "Extra top - long span": "\u2014",
+               "Distribution": _bars_hash(res.get("reinf_dist"))}
     else:
-        names = {"neg_int": "hogging at interior support", "pos": "sagging at midspan",
-                 "neg_ext": "hogging at exterior support"}
-        for ax in ("x", "y"):
-            block = (res.get("reinf_strips") or {}).get(ax)
-            if not block:
-                continue
-            for strip, sname in (("column_strip", "column strip"), ("middle_strip", "middle strip")):
-                s = block[strip]
-                for k in ("neg_int", "pos", "neg_ext"):
-                    f = s.get(k)
-                    if isinstance(f, dict):
-                        rows.append(_strip(f, f"{ax.upper()}-direction {sname}, {names[k]} (width {s['width_mm']} mm)"))
+        disc = res.get("discontinuous_edge_top") or {}
+        row = {"Nomenclature": mark, "Thickness D (mm)": res["D"],
+               "Main bottom - short span": _bars_hash(res.get("reinf_short")),
+               "Main bottom - long span": _bars_hash(res.get("reinf_long")),
+               "Extra top - short span": _bars_hash(_heavier(res.get("reinf_short_top"), disc.get("short_span_bars_at_long_edges"))),
+               "Extra top - long span": _bars_hash(_heavier(res.get("reinf_long_top"), disc.get("long_span_bars_at_short_edges"))),
+               "Distribution": _bars_hash(res.get("reinf_dist"))}
+        tm = res.get("torsion_mesh") or {}
+        det = tm.get("details") or {}
+        if det:
+            z = tm.get("mesh_zone_size_mm")
+            parts = []
+            for key, tag in (("discontinuous", "2-edge corners"), ("mixed", "1-edge corners")):
+                g = det.get(key)
+                if g:
+                    parts.append(f"{tag}: #{g['phi']} @ {int(g['spacing'])} C/C")
+            row["Torsion mesh (4 layers)"] = "; ".join(parts) + f" over {z} x {z} mm"
+    row = {"Sr.": 1, **row}
+    return pd.DataFrame([row], dtype=object)
+
+
+def reinforcement_table(res: Dict[str, Any], mark: Optional[str] = None) -> pd.DataFrame:
+    """Reinforcement schedule: the simple one-row site schedule for A / B (``mark`` = slab reference entered by the
+    user, shown under Nomenclature), the strip table for flat slabs."""
+    if res["module"] in ("A", "B"):
+        return slab_schedule(res, mark)
+    rows: List[Optional[Dict[str, Any]]] = []
+    names = {"neg_int": "hogging at interior support", "pos": "sagging at midspan",
+             "neg_ext": "hogging at exterior support"}
+    for ax in ("x", "y"):
+        block = (res.get("reinf_strips") or {}).get(ax)
+        if not block:
+            continue
+        for strip, sname in (("column_strip", "column strip"), ("middle_strip", "middle strip")):
+            s = block[strip]
+            for k in ("neg_int", "pos", "neg_ext"):
+                f = s.get(k)
+                if isinstance(f, dict):
+                    rows.append(_strip(f, f"{ax.upper()}-direction {sname}, {names[k]} (width {s['width_mm']} mm)"))
     return _df(rows)
 
 
@@ -164,15 +179,20 @@ def _ext(g: Dict[str, Any], label: str) -> Dict[str, Any]:
             "Bars": bars(g), "Ast,prov (mm2/m)": g.get("Ast_prov"), "pt,prov (%)": None}
 
 
-def _status(ratio: float, punching: bool = False) -> str:
-    """Site-reserve classification of a Demand/Capacity ratio (MAX_UTIL = 0.90)."""
+def _lim(res_or_audit: Dict[str, Any]) -> float:
+    """Utilisation limit of the run (0.90 unless the user entered a utilisation ratio)."""
+    return float(res_or_audit.get("util_limit") or MAX_UTIL)
+
+
+def _status(ratio: float, punching: bool = False, limit: float = MAX_UTIL) -> str:
+    """Classification of a Demand/Capacity ratio against the utilisation limit (default 0.90)."""
     if punching:
-        if ratio <= MAX_UTIL + 1e-9:
+        if ratio <= limit + 1e-9:
             return STATUS_OK
-        if ratio <= PUNCH_STIRRUP_UTIL + 1e-9:
+        if ratio <= 1.5 * limit + 1e-9:
             return STATUS_REINF
         return STATUS_LOW if ratio <= 1.5 + 1e-9 else STATUS_FAIL
-    if ratio <= MAX_UTIL + 1e-9:
+    if ratio <= limit + 1e-9:
         return STATUS_OK
     return STATUS_LOW if ratio <= 1.0 + 1e-9 else STATUS_FAIL
 
@@ -184,12 +204,13 @@ def utilisation(res: Dict[str, Any]) -> List[Dict[str, Any]]:
     <= 1.35 with closed stirrups.
     """
     a = res["audit"]
+    lim = _lim(res)
     out: List[Dict[str, Any]] = []
 
     def add(name: str, demand: float, capacity: float, unit: str, rule: str, punching: bool = False) -> None:
         ratio = demand / capacity if capacity else float("inf")
         out.append({"check": name, "demand": demand, "capacity": capacity, "unit": unit,
-                    "ratio": ratio, "status": _status(ratio, punching), "rule": rule})
+                    "ratio": ratio, "status": _status(ratio, punching, lim), "rule": rule})
 
     worst: Optional[Tuple[float, Dict[str, Any]]] = None
     worst_s: Optional[Tuple[float, Dict[str, Any]]] = None
@@ -214,7 +235,7 @@ def utilisation(res: Dict[str, Any]) -> List[Dict[str, Any]]:
     if worst_s:
         f = worst_s[1]
         add("Steel: Ast,reqd / Ast,prov (worst strip)", f["Ast_reqd"], f["Ast_prov"], "mm2/m",
-            "Ast,prov >= Ast,reqd / 0.90 (site reserve)")
+            f"Ast,prov >= Ast,reqd / {lim:.2f}")
 
     add("Deflection: (l/d) provided / (l/d) allowed", a["ld_prov"], a["ld_max"], "-", "IS 456 Cl. 23.2.1")
     if res["module"] in ("A", "B"):
@@ -225,11 +246,11 @@ def utilisation(res: Dict[str, Any]) -> List[Dict[str, Any]]:
         p = (res.get("punching") or {}).get("column")
         if p:
             add("Punching at column: tau_v2 / tau_c2", p["tau_v2"], p["tau_c2"], "MPa",
-                "IS 456 Cl. 31.6 (<= 0.90; <= 1.35 with closed stirrups)", True)
+                f"IS 456 Cl. 31.6 (<= {lim:.2f}; <= {1.5 * lim:.2f} with closed stirrups)", True)
         e = (res.get("punching") or {}).get("drop_edge")
         if e:
             add("Punching at drop-panel edge: tau_v2 / tau_c2", e["tau_v2"], e["tau_c2"], "MPa",
-                "IS 456 Cl. 31.6 (<= 0.90; <= 1.35 with closed stirrups)", True)
+                f"IS 456 Cl. 31.6 (<= {lim:.2f}; <= {1.5 * lim:.2f} with closed stirrups)", True)
     return out
 
 
@@ -281,8 +302,8 @@ def fixed_depth_blocks(res: Dict[str, Any]) -> List[Block]:
         n_low = len(fd.get("low_margin", []))
         blocks.append(("p", (f"**{n_fail} of {len(fd['checks'])} checks FAIL** at the fixed depth D = {fd['D_fixed']} mm."
                              if n_fail else (f"**{res.get('verdict', VERDICT_LOW_MARGIN)}** at the fixed depth D = {fd['D_fixed']} mm: "
-                                             f"{n_low} check(s) have 0.90 < U <= 1.00 (less than the 10 % site reserve)."
-                                             if n_low else f"**All {len(fd['checks'])} checks PASS (U <= 0.90)** at the fixed depth D = {fd['D_fixed']} mm."))))
+                                             f"{n_low} check(s) have {_lim(res):.2f} < U <= 1.00 (above the utilisation target)."
+                                             if n_low else f"**All {len(fd['checks'])} checks PASS (U <= {_lim(res):.2f})** at the fixed depth D = {fd['D_fixed']} mm."))))
         blocks.append(("table", fixed_depth_table(res)))
         if fd.get("phi_tried"):
             blocks.append(("p", f"Bar diameters tried (mm): {', '.join(str(b) for b in fd['phi_tried'])}; "
@@ -307,7 +328,7 @@ INPUT_LABELS = [
     ("lateral_loads", "Lateral loads on the frame"), ("beam_depth", "Supporting beam depth (mm)"),
     ("alpha_bm", "Beam/slab stiffness alpha_bm"),
     ("w_LL", "Live load w_LL (kN/m2)"), ("w_FF", "Floor finish / partitions w_FF (kN/m2)"),
-    ("exposure", "Exposure condition"), ("fck", "Concrete grade fck (MPa)"), ("fy", "Steel grade fy (MPa)"),
+    ("exposure", "Exposure condition"), ("slab_ref", "Slab / project reference"), ("util_limit", "Utilisation ratio limit (blank = 0.90)"), ("fck", "Concrete grade fck (MPa)"), ("fy", "Steel grade fy (MPa)"),
     ("phi_bot", "Bottom bar diameter phi_bot (mm)"), ("phi_top", "Top bar diameter phi_top (mm)"),
     ("phi_dist", "Distribution bar diameter phi_dist (mm)"), ("s_fixed", "Fixed main-bar spacing s_fixed (mm)"),
     ("D_min", "Minimum overall depth (mm) [override]"), ("cover_override", "Cover override (mm) [override]"),
@@ -315,7 +336,7 @@ INPUT_LABELS = [
 ]
 
 
-AUTO_KEYS = ("fck", "fy", "phi_bot", "phi_top", "phi_dist", "s_fixed")
+AUTO_KEYS = ("util_limit", "fck", "fy", "phi_bot", "phi_top", "phi_dist", "s_fixed")
 
 
 def _is_auto(v: Any) -> bool:
@@ -329,7 +350,7 @@ def inputs_table(inp: Dict[str, Any]) -> pd.DataFrame:
         if key in AUTO_KEYS:
             if key in ("phi_bot", "phi_top") and v in (None, "", 0) and inp.get("phi"):
                 v = inp["phi"]                           # legacy single main-bar input
-            rows.append({"Input": label, "Value": "Auto" if _is_auto(v) else fmt(v)})
+            rows.append({"Input": label, "Value": ("0.90 (default)" if key == "util_limit" else "Auto") if _is_auto(v) else fmt(v)})
             continue
         if v is None or (key in ("D_min", "D_fixed", "cover_override", "drop_projection", "xd", "cap_c1", "cap_c2", "alpha_edge_beam",
                                  "column_offset_pct", "beam_depth", "alpha_bm") and not v):
@@ -362,7 +383,7 @@ def _deflection_block(a: Dict[str, Any], span_text: str) -> List[Block]:
         f"{(' x ' + fmt(kc)) if kc is not None else ''} = {fmt(a['ld_max'])}",
         f"(l/d)prov = {span_text} = {fmt(a['ld_prov'])}   ->  "
         f"U = {fmt(a['ld_prov'] / a['ld_max'], 3)}  ->  "
-        f"{'OK (U <= 0.90)' if a['ld_prov'] <= MAX_UTIL * a['ld_max'] + 1e-9 else ('LOW MARGIN (0.90 < U <= 1.00)' if a['ld_prov'] <= a['ld_max'] + 1e-9 else 'NOT OK (U > 1.00)')}",
+        f"{f'OK (U <= {_lim(a):.2f})' if a['ld_prov'] <= _lim(a) * a['ld_max'] + 1e-9 else (f'LOW MARGIN ({_lim(a):.2f} < U <= 1.00)' if a['ld_prov'] <= a['ld_max'] + 1e-9 else 'NOT OK (U > 1.00)')}",
     ])]
 
 
@@ -378,8 +399,8 @@ def _shear_block(res: Dict[str, Any]) -> List[Block]:
             f"k tau_c = {fmt(a['k_tau_c'], 3)} MPa",
             f"tau_c,max = {fmt(a['tau_max_limit'], 2)} MPa (Table 20);  "
             f"U = tau_v / min(k tau_c, tau_c,max) = {fmt(a['tau_v'] / min(a['k_tau_c'], a['tau_max_limit']), 3)}  ->  "
-            + ("OK (U <= 0.90)" if a["tau_v"] <= MAX_UTIL * min(a["k_tau_c"], a["tau_max_limit"]) + 1e-9 else
-               ("LOW MARGIN (0.90 < U <= 1.00)" if a["tau_v"] <= min(a["k_tau_c"], a["tau_max_limit"]) + 1e-9 else "NOT OK (U > 1.00)")),
+            + (f"OK (U <= {_lim(a):.2f})" if a["tau_v"] <= _lim(a) * min(a["k_tau_c"], a["tau_max_limit"]) + 1e-9 else
+               (f"LOW MARGIN ({_lim(a):.2f} < U <= 1.00)" if a["tau_v"] <= min(a["k_tau_c"], a["tau_max_limit"]) + 1e-9 else "NOT OK (U > 1.00)")),
         ]),
     ]
 
@@ -534,7 +555,7 @@ def _calc_flat(res: Dict[str, Any], inp: Dict[str, Any]) -> List[Section]:
     secs.append({"title": "5. Static moment and distribution (IS 456 Cl. 31.4.2 and 31.5.5)", "blocks": ddm})
     secs.append({"title": "6. Strip reinforcement", "blocks": [
         ("p", "Column / middle strip shares per IS 456 Cl. 31.5.5; steel per metre width of each strip."),
-        ("table", reinforcement_table(res))]})
+        ("table", reinforcement_table(res, inp.get("slab_ref")))]})
 
     p = (res.get("punching") or {}).get("column")
     pun: List[Block] = []
@@ -547,7 +568,7 @@ def _calc_flat(res: Dict[str, Any], inp: Dict[str, Any]) -> List[Section]:
             f"tau (moment transfer) = {fmt(p['tau_moment'], 3)} MPa;  tau_v2 = {fmt(p['tau_v2'], 3)} MPa",
             f"beta_c = {fmt(p['beta_c'], 2)} (short side / long side <= 1.0);  ks = min(0.5 + beta_c, 1.0) = {fmt(p['ks'], 2)}",
             f"tau_c2 = ks x 0.25 sqrt(fck) = {fmt(p['ks'], 2)} x 0.25 x sqrt({fck}) = {fmt(p['tau_c2'], 3)} MPa",
-            f"tau_v2 / tau_c2 = {fmt(p['ratio'], 3)}  ->  {_punch_text(p)}",
+            f"tau_v2 / tau_c2 = {fmt(p['ratio'], 3)}  ->  {_punch_text(p, _lim(a))}",
         ]))
         if p.get("Asv_mm2"):
             pun.append(("p", f"Required shear reinforcement area Asv approx. {fmt(p['Asv_mm2'], 0)} mm2 within the critical perimeter."))
@@ -555,18 +576,18 @@ def _calc_flat(res: Dict[str, Any], inp: Dict[str, Any]) -> List[Section]:
     if e:
         pun.append(("p", "**Second critical section at the drop-panel edge**"))
         pun.append(("eq", [f"d = {fmt(e['d'], 0)} mm, bo = {fmt(e['bo'], 0)} mm, Vu2 = {fmt(e['Vu2'])} kN, "
-                           f"tau_v2 = {fmt(e['tau_v2'], 3)} MPa vs tau_c2 = {fmt(e['tau_c2'], 3)} MPa  ->  {_punch_text(e)}"]))
+                           f"tau_v2 = {fmt(e['tau_v2'], 3)} MPa vs tau_c2 = {fmt(e['tau_c2'], 3)} MPa  ->  {_punch_text(e, _lim(a))}"]))
     secs.append({"title": "7. Punching shear at the interior column (IS 456 Cl. 31.6)", "blocks": pun})
     secs.append({"title": "8. Deflection control (IS 456 Cl. 31.2.1)",
                  "blocks": _deflection_block(a, "l / d of the longer span (column-strip tension steel depth)")})
     return secs
 
 
-def _punch_text(p: Dict[str, Any]) -> str:
+def _punch_text(p: Dict[str, Any], lim: float = MAX_UTIL) -> str:
     if p.get("status") == "REINF" and p.get("low_margin"):
-        return "1.35 tau_c2 < tau_v2 <= 1.5 tau_c2: closed stirrups required, LOW MARGIN"
-    return {"PASS": "OK (U <= 0.90), no shear reinforcement needed",
-            "REINF": "0.90 tau_c2 < tau_v2 <= 1.35 tau_c2: closed stirrups required",
+        return f"{1.5 * lim:.2f} tau_c2 < tau_v2 <= 1.5 tau_c2: closed stirrups required, LOW MARGIN"
+    return {"PASS": f"OK (U <= {lim:.2f}), no shear reinforcement needed",
+            "REINF": f"{lim:.2f} tau_c2 < tau_v2 <= {1.5 * lim:.2f} tau_c2: closed stirrups required",
             }.get(p.get("status"), "FAIL: tau_v2 > 1.5 tau_c2, increase thickness / column size")
 
 
@@ -633,19 +654,19 @@ def build_report(res: Dict[str, Any], inp: Dict[str, Any], title: str = "RC Slab
         return secs
     if fixed_full:
         verdict = ((f"**{res.get('verdict')}** - every check satisfied at the fixed depth" if res.get("verdict") != "PASS"
-                    else "all checks satisfied (U <= 0.90) at the fixed depth") if status == "PASS"
+                    else f"all checks satisfied (U <= {_lim(res):.2f}) at the fixed depth") if status == "PASS"
                    else "**FAILS the audit at the fixed depth** (best schedule found is shown; see the fixed-depth audit)")
         head = (f"**{res['classification']}** - {verdict} **D = {res['D']} mm**, "
                 f"factored load **wu = {fmt(res['wu'])} kN/m2**.")
     else:
-        head = (f"**{res['classification']}** - all checks satisfied with every utilisation <= 0.90. "
+        head = (f"**{res['classification']}** - all checks satisfied with every utilisation <= {_lim(res):.2f}. "
                 f"Overall depth **D = {res['D']} mm**, "
                 f"factored load **wu = {fmt(res['wu'])} kN/m2**.")
     blocks_r: List[Block] = [("p", head)]
     if res.get("locks"):
         blocks_r.append(("p", "Inputs on Auto are selected by the engine; any explicit value is locked. "
                               + "; ".join(f"{k} = {v}" for k, v in res["locks"].items())))
-    blocks_r.append(("table", reinforcement_table(res)))
+    blocks_r.append(("table", reinforcement_table(res, inp.get("slab_ref"))))
     secs.append({"title": "Result", "blocks": blocks_r})
     secs += build_calculations(res, inp)
     ut = utilisation(res)

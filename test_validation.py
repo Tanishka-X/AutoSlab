@@ -1298,5 +1298,71 @@ def test_dashboard_auto_lock_inputs_clauses_downloads():
     assert not at.exception and not at.error
 
 
+# ===========================================================================
+# 11. Optional utilisation ratio and the one-row site schedule
+# ===========================================================================
+@cat("Utilisation input")
+def test_user_utilisation_ratio_governs_the_weakest_section():
+    base = dict(BASE_ONE_WAY, boundary_type="Continuous", n_spans=3, lxn=3800, lyn=9000, **AUTO)
+    default = run_slab_design(base)
+    assert default["util_limit"] == 0.90 and default["verdict"] == "PASS"
+    depths = {}
+    for u in (0.60, 0.75, 0.90, 1.00):
+        r = run_slab_design({**base, "util_limit": u})
+        assert r["status"] == "PASS" and r["util_limit"] == u
+        assert all(v <= u + 2e-3 for v in r["utilisation"].values()), (u, r["utilisation"])
+        a = r["audit"]
+        assert a["ld_prov"] <= u * a["ld_max"] + 1e-6 and a["tau_v"] <= u * min(a["k_tau_c"], a["tau_max_limit"]) + 2e-3
+        for k in ("reinf_short", "reinf_short_top"):
+            f = r[k]
+            assert f["R"] <= u * f["R_lim"] + 2e-3 and f["Ast_prov"] + 1e-6 >= max(f["Ast_reqd"] / u, f["Ast_min"])
+        depths[u] = r["D"]
+    assert depths[1.00] <= depths[0.90] <= depths[0.75] <= depths[0.60]
+    assert run_slab_design({**base, "util_limit": 0})["D"] == default["D"]               # 0 / blank = default
+    assert run_slab_design({**base, "util_limit": ""})["D"] == default["D"]
+    for bad in (0.3, 1.2, -1, "abc"):
+        assert run_slab_design({**base, "util_limit": bad})["status"] == "ERROR"
+
+
+@cat("Utilisation input")
+def test_user_utilisation_ratio_in_fixed_mode_and_flat_slab():
+    inp = dict(BASE_ONE_WAY, lxn=4000, lyn=9000, D_fixed=160, **AUTO)
+    r1 = run_slab_design({**inp, "util_limit": 1.0})
+    r2 = run_slab_design({**inp, "util_limit": 0.7})
+    for r, u in ((r1, 1.0), (r2, 0.7)):
+        for k in r["fixed_depth"]["checks"]:
+            if k["util"] is not None and k["level"] == "pass" and k["kind"] != "punching":
+                assert k["util"] <= u + 1e-9
+    assert not any(k["level"] == "low_margin" for k in r1["fixed_depth"]["checks"])      # no band above 1.00
+    flat = run_slab_design({**BASE_FLAT, **AUTO, "util_limit": 0.75})
+    assert flat["status"] == "PASS" and flat["utilisation"]["flexure"] <= 0.75 + 2e-3 \
+        and flat["punching"]["column"]["util"] <= 1.5 * 0.75 + 1e-3
+
+
+@cat("Report")
+def test_one_row_site_schedule_has_no_edge_or_middle_strip_split():
+    import report as R
+    one = run_slab_design(dict(BASE_ONE_WAY, boundary_type="Continuous", n_spans=3, lxn=3500, lyn=9000, **AUTO))
+    t = R.reinforcement_table(one)
+    assert len(t) == 1 and list(t.columns)[:3] == ["Sr.", "Nomenclature", "Thickness D (mm)"]
+    assert t["Main bottom - short span"][0].startswith("#") and "C/C" in t["Extra top - short span"][0]
+    assert t["Distribution"][0].startswith("#") and "Torsion mesh (4 layers)" not in t.columns
+    two = run_slab_design(dict(BASE_ONE_WAY, support_type=SUPPORT_WALL, boundary_type=list(PANEL_BOUNDARIES)[3],
+                               lxn=4000, lyn=5000, corner_restrained=True, **AUTO))
+    t = R.reinforcement_table(two)
+    assert len(t) == 1 and "Torsion mesh (4 layers)" in t.columns and "2-edge corners" in t["Torsion mesh (4 layers)"][0]
+    assert not any("edge strip" in str(c).lower() or "middle" in str(c).lower() for c in t.columns)
+    # the Nomenclature is the user's slab / project reference (default S1 only when blank)
+    assert R.reinforcement_table(one, "FS-12")["Nomenclature"][0] == "FS-12"
+    assert R.reinforcement_table(one, "  ")["Nomenclature"][0] == "S1"
+    doc = R.build_report(one, {**dict(BASE_ONE_WAY), "slab_ref": "Roof slab RS3"})
+    assert any("RS3" in str(b[1].to_string()) for sec in doc for b in sec["blocks"] if b[0] == "table")
+    # a two-way slab with every edge discontinuous and corners NOT restrained has no torsion mesh
+    free = run_slab_design(dict(BASE_ONE_WAY, support_type=SUPPORT_WALL, boundary_type="Simply Supported", lxn=4000,
+                                lyn=5000, **AUTO))
+    if free["module"] == "B":
+        assert "Torsion mesh (4 layers)" not in R.reinforcement_table(free).columns
+
+
 if __name__ == "__main__":
     sys.exit(main())

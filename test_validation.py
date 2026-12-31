@@ -31,7 +31,7 @@ import pytest
 
 from slab_engine import (
     FLAT_PANEL_POSITIONS, SUPPORT_COLUMN, SUPPORT_FLEX_BEAM, SUPPORT_TWO_EDGES, SUPPORT_WALL,
-    BOUNDARY_ONE_WAY, run_slab_design, two_way_ld_basic,
+    BOUNDARY_ONE_WAY, MAX_UTIL, VERDICT_LOW_MARGIN, run_slab_design, two_way_ld_basic,
 )
 from tables import (
     EXPOSURE_RULES, MAX_D, MIN_BAR_SPACING, PANEL_BOUNDARIES, get_kt, get_table26_coeffs, get_tau_c,
@@ -51,13 +51,21 @@ def cat(name):
 # ---------------------------------------------------------------------------
 # Independent reference helpers (deliberately re-derived, not imported)
 # ---------------------------------------------------------------------------
+def floor25(v):
+    return int(math.floor(v / 25.0 + 1e-9) * 25)
+
+
 def ref_flexure(Mu, d, D, fck, fy, phi):
-    """Ast,reqd, Ast,min and the 5 mm-rounded spacing for a 1000 mm strip (rulebook A3)."""
+    """
+    Ast,reqd, Ast,min and the spacing for a 1000 mm strip (rulebook A3 + the 10 % site reserve):
+    Ast,prov >= max(Ast,reqd / 0.90, Ast,min), spacing rounded DOWN to a multiple of 25 mm, cap min(3d, 300).
+    """
     R = Mu * 1e6 / (1000.0 * d * d)
     pt = 50.0 * fck / fy * (1.0 - math.sqrt(1.0 - 4.598 * R / fck))
     ast = pt / 100.0 * 1000.0 * d
     ast_min = (0.0015 if fy == 250 else 0.0012) * 1000.0 * D
-    s = math.floor(min(1000.0 * math.pi * phi ** 2 / 4.0 / max(ast, ast_min), 3.0 * d, 300.0) / 5.0 + 1e-9) * 5
+    target = max(ast / 0.90, ast_min)
+    s = floor25(min(1000.0 * math.pi * phi ** 2 / 4.0 / target, floor25(min(3.0 * d, 300.0))))
     return R, ast, ast_min, s
 
 
@@ -158,11 +166,12 @@ def test_A_simply_supported_matches_hand_calculation():
     assert r["moments"]["Mu_pos"] == pytest.approx(Mu, abs=0.01)
     f = r["reinf_short"]
     assert f["R"] == pytest.approx(R, abs=1e-3) and f["Ast_reqd"] == pytest.approx(ast, abs=0.1)
-    assert f["spacing"] == s == 230 and f["Ast_prov"] == pytest.approx(1000 * math.pi * 25 / 230, abs=0.1)
+    assert f["spacing"] == s == 200 and f["Ast_prov"] == pytest.approx(1000 * math.pi * 25 / 200, abs=0.1)
+    assert f["Ast_reqd"] / f["Ast_prov"] <= 0.90                                   # U_steel with the 10 % reserve
     assert r["reinf_short_top"] is None and r["anchorage_Ld_mm"] is None
     assert r["audit"]["ld_basic"] == 20.0
     # distribution steel = Ast,min = 0.12 % b D, 8 mm bars, s <= min(5d, 450)
-    assert r["reinf_dist"]["Ast_reqd"] == pytest.approx(0.0012 * 1000 * D, abs=0.1) and r["reinf_dist"]["spacing"] == 295
+    assert r["reinf_dist"]["Ast_reqd"] == pytest.approx(0.0012 * 1000 * D, abs=0.1) and r["reinf_dist"]["spacing"] == 275
 
 
 @cat("Module A hand-check")
@@ -511,21 +520,35 @@ def test_preflight_validation_reports_every_problem():
 
 
 @cat("Guardrails")
-def test_grade_upgrade_and_cover_enforced():
-    r = one_way(exposure="Very Severe")
-    assert r["fck_used"] == 35 and r["cover"] == 45 and any("upgraded from M20 to M35" in w for w in r["warnings"])
-    assert one_way(exposure="Extreme")["cover"] == 75
+def test_grade_auto_minimum_locked_fail_and_cover_enforced():
+    # Auto grade = IS 456 Table 5 minimum for the exposure (then the cover allowance of that grade)
+    r = one_way(exposure="Very Severe", fck="Auto")
+    assert r["status"] == "PASS" and r["fck_used"] == 35 and r["cover"] == 45
+    assert any("Auto = M35" in w for w in r["warnings"])
+    assert one_way(exposure="Extreme", fck="Auto")["cover"] == 75
+    # An explicit grade below the minimum is LOCKED -> FAIL (Cl. 8.2.4 / Table 5), never silently upgraded
+    r = one_way(exposure="Very Severe", fck=20)
+    assert r["status"] == "FAIL" and "Table 5" in r["message"] and "fck_used" not in r
+    # explicit grade at/above the minimum is used exactly as given
+    assert one_way(exposure="Very Severe", fck=40)["fck_used"] == 40
     assert one_way(phi=12)["cover"] == 20 and one_way(phi=10)["cover"] == 15
 
 
 @cat("Guardrails")
-def test_bar_diameter_rule_steps_down_and_up():
+def test_locked_bar_never_changes_and_auto_steps_up_only_for_spacing():
+    # A locked phi > D/8 is never stepped down: D is raised instead (Cl. 26.5.2.2)
     r = one_way(lxn=2000, phi=16)
-    assert r["status"] == "PASS" and r["phi"] == 12 and r["phi"] <= r["D"] / 8
-    assert any("changed from 16 mm to 12 mm" in w for w in r["warnings"])
-    r = one_way(lxn=5000, lyn=6000, phi=8, w_LL=10.0)
-    assert r["status"] == "PASS" and r["phi"] > 8 and r["reinf_short"]["spacing"] >= MIN_BAR_SPACING
-    assert any("bar spacing >= 75 mm" in w for w in r["warnings"])
+    assert r["status"] == "PASS" and r["phi_bot"] == r["phi"] == 16 and r["phi"] <= r["D"] / 8
+    assert not any("changed from" in w for w in r["warnings"])
+    # a locked small bar that cannot reach spacing >= 75 mm FAILS rather than switching bar
+    r = one_way(lxn=5000, lyn=6000, phi=8, phi_dist=8, w_LL=10.0)
+    assert r["status"] == "FAIL" and "0.90" in r["message"]
+    # Auto bars start at 10 mm (8 mm distribution) and step up only when the spacing would be < 75 mm
+    r = one_way(lxn=3000)
+    assert r["status"] == "PASS" and (r["phi_bot"], r["phi_dist"]) == (10, 8) and r["phi_bot"] == r["phi"]
+    r = one_way(lxn=5000, lyn=6000, w_LL=10.0, phi=0, phi_dist=0)
+    assert r["status"] == "PASS" and r["phi_bot"] == 12 and r["reinf_short"]["spacing"] >= MIN_BAR_SPACING
+    assert any("Auto bottom bars: 12 mm" in w for w in r["warnings"])
 
 
 @cat("Guardrails")
@@ -611,17 +634,20 @@ def test_random_inputs_never_crash_and_every_pass_obeys_the_rulebook():
         D = res["D"]
         assert D <= MAX_D and D % 5 == 0 and res["phi"] <= D / 8 + 1e-9, inp
         for name, f in _all_spacings(res):
-            assert f["spacing"] >= MIN_BAR_SPACING and f["spacing"] % 5 == 0 and f["phi"] <= D / 8 + 1e-9, (name, inp)
+            assert f["spacing"] >= MIN_BAR_SPACING and f["spacing"] % 25 == 0 and f["phi"] <= D / 8 + 1e-9, (name, inp)
         a = res["audit"]
-        assert a["ld_prov"] <= a["ld_max"] + 1e-6, inp
+        assert a["ld_prov"] <= MAX_UTIL * a["ld_max"] + 1e-6, inp                     # U_defl <= 0.90
+        assert res["verdict"] == "PASS", inp
         if res["module"] in ("A", "B"):
-            assert a["tau_v"] <= a["k_tau_c"] + 1e-6 and a["tau_v"] <= a["tau_max_limit"] + 1e-6, inp
+            allow = min(a["k_tau_c"], a["tau_max_limit"])
+            assert a["tau_v"] <= MAX_UTIL * allow + 2e-3, inp                          # U_shear <= 0.90
             for k in ("reinf_short", "reinf_short_top", "reinf_long", "reinf_long_top"):
                 f = res.get(k)
                 if f:
-                    assert f["R"] <= f["R_lim"] + 1e-6 and f["Ast_prov"] + 1e-6 >= f["Ast_design"], (k, inp)
+                    assert f["R"] <= MAX_UTIL * f["R_lim"] + 2e-3, (k, inp)                       # U_flex <= 0.90
+                    assert f["Ast_prov"] + 1e-6 >= max(f["Ast_reqd"] / MAX_UTIL, f["Ast_min"]), (k, inp)   # U_steel
         else:
-            assert a["D_provided"] >= a["D_req_C1"] - 1e-6 and a["punching_ratio"] <= 1.5 + 1e-6, inp
+            assert a["D_provided"] >= a["D_req_C1"] - 1e-6 and a["punching_ratio"] <= 1.5 * MAX_UTIL + 1e-6, inp
     assert n_pass > 500
 
 
@@ -665,15 +691,16 @@ def test_pm_ex52_one_way_simply_supported():
     close(r["moments"]["Mu_pos"], 32.4, 0.005, "Mu (book rounds lx to 4.16 m, engine uses 4.165 m)")
     a = r["audit"]
     close(a["ld_prov"], 25.2, 0.005, "(l/d) provided")
-    close(a["ld_max"], 28.0, 0.005, "(l/d) max")
-    assert a["ld_prov"] <= a["ld_max"]
+    # Printed (l/d)max = 28.0 (fs from the book's bars).  With the 10 % site reserve the engine provides
+    # more steel (lower fs, higher kt), so its (l/d)max is higher; the limit is U_defl = ld_prov/ld_max <= 0.90.
+    assert 28.0 <= a["ld_max"] <= 1.3 * 28.0 and a["ld_prov"] <= 0.90 * a["ld_max"]
     f = r["reinf_short"]
     # Printed Ast,reqd = 599 mm2/m; the IS 456 Annex G formula applied to the printed Mu and d gives
     # about 580, so a 4 % window is used.  Spacing is rounded to 5 mm here and to 25 mm in the book.
     close(f["Ast_reqd"], 599.0, 0.04, "Ast,reqd")
-    assert f["phi"] == 10 and f["Ast_prov"] >= f["Ast_reqd"]
+    assert f["phi"] == 10 and f["Ast_prov"] >= f["Ast_reqd"] / 0.90 and f["spacing"] == 100   # 25 mm multiple
     dist = r["reinf_dist"]
-    assert dist["phi"] == 8 and dist["Ast_prov"] >= 240.0 and abs(dist["spacing"] - 200) <= 10
+    assert dist["phi"] == 8 and dist["Ast_prov"] >= 240.0 and dist["spacing"] == 200
 
 
 @cat("Textbook benchmarks")
@@ -724,15 +751,15 @@ def test_pm_ex112_two_way_type9():
     close(m["Muy_pos"], 11.69, 0.02, "Muy")
     close(r["reinf_short"]["Ast_reqd"], 334.0, 0.025, "Ast,x")
     close(r["reinf_long"]["Ast_reqd"], 264.0, 0.025, "Ast,y")
-    assert (r["reinf_short"]["phi"], r["reinf_short"]["spacing"]) == (8, 150)
-    assert (r["reinf_long"]["phi"], r["reinf_long"]["spacing"]) == (8, 190)
+    assert (r["reinf_short"]["phi"], r["reinf_short"]["spacing"]) == (8, 125)
+    assert (r["reinf_long"]["phi"], r["reinf_long"]["spacing"]) == (8, 150)
     t = r["torsion_mesh"]
-    assert t["mesh_zone_size_mm"] == 830 and t["details"]["discontinuous"]["spacing"] == 200
+    assert t["mesh_zone_size_mm"] == 830 and t["details"]["discontinuous"]["spacing"] == 150
     assert t["corner_counts"]["discontinuous"] == 4
     a = r["audit"]
     close(a["ld_prov"], 30.4, 0.005, "(l/d) provided")
     assert a["ld_prov"] <= 31.0 <= a["ld_max"] * 1.04      # printed (l/d)max = 31.0; engine kt differs slightly
-    assert a["ld_prov"] <= a["ld_max"]
+    assert a["ld_prov"] <= 0.90 * a["ld_max"]
 
 
 @cat("Textbook benchmarks")
@@ -899,9 +926,10 @@ def test_fixed_depth_failure_reports_every_check_and_suggestions():
 @cat("Fixed depth")
 def test_fixed_depth_flexure_congestion_and_flat_slab_failures():
     # over-reinforced section: R > R_lim is reported, not hidden
-    r = _fixed({**BASE_ONE_WAY, "lxn": 4500, "w_LL": 6.0, "fy": 250, "phi": 8}, 140)
+    r = _fixed({**BASE_ONE_WAY, "lxn": 4500, "w_LL": 6.0, "fy": 250, "phi": 8}, 120)
     kinds = {k["kind"]: k for k in r["fixed_depth"]["checks"]}
     assert r["status"] == "FAIL" and not kinds["flexure"]["ok"] and kinds["flexure"]["actual"] > kinds["flexure"]["allowable"]
+    assert kinds["flexure"]["util"] > 1.0 and kinds["flexure"]["level"] == "fail"
     assert "Flexure (R > R_lim)" in " ".join(r["fixed_depth"]["suggestions"])
     # congestion: a thin, heavily loaded slab cannot get a valid spacing with any bar <= D/8
     r = _fixed({**BASE_ONE_WAY, "lxn": 4500, "w_LL": 6.0, "fy": 250, "phi": 8}, 120)
@@ -912,18 +940,24 @@ def test_fixed_depth_flexure_congestion_and_flat_slab_failures():
     r = _fixed(BASE_FLAT, 150)
     kinds = {k["kind"]: k for k in r["fixed_depth"]["checks"]}
     assert r["status"] == "FAIL" and not kinds["thickness"]["ok"] and not kinds["punching"]["ok"]
-    assert kinds["punching"]["allowable"] == pytest.approx(1.5 * r["punching"]["column"]["tau_c2"], abs=1e-3)
+    assert kinds["punching"]["util"] > 1.5 and kinds["punching"]["level"] == "fail"
+    assert kinds["punching"]["util"] == pytest.approx(r["punching"]["column"]["tau_v2"] / r["punching"]["column"]["tau_c2"], abs=2e-3)
     assert "drop panels or column capitals" in " ".join(r["fixed_depth"]["suggestions"])
     assert _fixed(BASE_FLAT, 300)["status"] == "PASS"
 
 
 @cat("Fixed depth")
 def test_fixed_depth_bar_selection_and_input_validation():
-    # a bar larger than D/8 is replaced by the best permitted size
+    # a LOCKED bar larger than D/8 is never replaced: the check FAILS (Cl. 26.5.2.2)
     r = _fixed({**PM52, "phi": 16}, 100)
-    assert r["fixed_depth"]["phi_tried"][0] == 12 and r["phi"] <= 100 / 8
-    # candidates: the user's bar, then larger, then smaller
-    assert _fixed(PM52, 200)["fixed_depth"]["phi_tried"] == [10, 12, 16, 8]
+    kinds = {k["kind"]: k for k in r["fixed_depth"]["checks"]}
+    assert r["status"] == "FAIL" and r["phi"] == 16 and not kinds["bar_size"]["ok"]
+    assert "Cl. 26.5.2.2" in " ".join(r["fixed_depth"]["suggestions"])
+    # Auto bars: sizes from 10 mm upwards (phi <= D/8) are all tried and the cheapest valid set is reported
+    r = _fixed({**PM52, "phi": 0, "phi_dist": 0}, 100)
+    assert r["fixed_depth"]["phi_tried"][0] == 10 and r["phi"] <= 100 / 8
+    assert _fixed({**PM52, "phi": 0, "phi_dist": 0}, 200)["fixed_depth"]["phi_tried"] == [10, 12, 16]
+    assert _fixed(PM52, 200)["fixed_depth"]["phi_tried"] == [10]                    # locked: only the given bar
     for bad in (83, 79, 605, -5, 70.5, "abc"):
         res = _fixed(PM52, bad)
         assert res["status"] == "ERROR" and "D_fixed" in res["message"], bad
@@ -951,6 +985,14 @@ def test_fixed_depth_random_sweep_invariants():
                 assert a["ld_prov"] <= a["ld_max"] + 1e-9
                 if res["module"] in ("A", "B"):
                     assert a["tau_v"] <= a["k_tau_c"] + 1e-9 and a["tau_v"] <= a["tau_max_limit"] + 1e-9
+                lows = [k for k in fd["checks"] if k["level"] == "low_margin"]
+                assert res["verdict"] == (VERDICT_LOW_MARGIN if lows else "PASS"), inp
+                assert bool(fd["low_margin"]) == bool(lows)
+                for k in fd["checks"]:
+                    if k["util"] is not None and k["level"] == "pass" and k["kind"] != "punching":
+                        assert k["util"] <= MAX_UTIL + 1e-9
+                    if k["level"] == "low_margin":
+                        assert MAX_UTIL < k["util"] <= 1.0 + 1e-9
             else:
                 assert fd["failed"] and fd["suggestions"] and "does not satisfy" in res["message"]
             import json
@@ -1040,6 +1082,125 @@ def main() -> int:
     for n, why in gaps:
         print(f"  GAP {n}: {why}")
     return 0 if not failed else 1
+
+
+# ===========================================================================
+# 9. Site-reserve rule (MAX_UTIL = 0.90), locking and Auto selection
+# ===========================================================================
+AUTO = dict(fck="Auto", fy="Auto", phi=0, phi_bot=0, phi_top=0, phi_dist=0, s_fixed=0)
+
+
+@cat("Site reserve")
+def test_every_auto_pass_has_all_utilisations_at_or_below_0_90():
+    rng = random.Random(2026)
+    n = 0
+    for _ in range(1500):
+        inp = {**_random_input(rng), **AUTO}
+        res = run_slab_design(inp)
+        if res["status"] != "PASS":
+            continue
+        n += 1
+        D = res["D"]
+        assert res["verdict"] == "PASS", inp
+        assert all(v <= MAX_UTIL + 2e-3 for k, v in res["utilisation"].items() if k != "punching"), inp
+        assert res["fck_used"] >= EXPOSURE_RULES[inp["exposure"]]["min_fck"] and res["fy_used"] == 415, inp
+        assert res["phi_bot"] <= D / 8 + 1e-9 and (res["phi_top"] or 0) <= D / 8 + 1e-9, inp
+        for name, f in _all_spacings(res):
+            assert f["spacing"] % 25 == 0 and f["spacing"] >= MIN_BAR_SPACING, (name, inp)
+        if res["module"] == "C":
+            pc = res["punching"]["column"]
+            assert pc["util"] <= 1.5 * MAX_UTIL + 1e-9 and not pc["low_margin"], inp
+    assert n > 400
+
+
+@cat("Site reserve")
+def test_ten_percent_reserve_in_steel_and_floor_to_25mm():
+    r = one_way(lxn=4000, lyn=9000, **AUTO)
+    f = r["reinf_short"]
+    assert r["status"] == "PASS" and f["Ast_prov"] >= f["Ast_reqd"] / 0.90 - 1e-6
+    assert f["spacing"] % 25 == 0 and r["reinf_dist"]["spacing"] % 25 == 0
+    assert r["utilisation"]["steel"] <= 0.90 and r["utilisation"]["flexure"] <= 0.90
+
+
+@cat("Site reserve")
+def test_auto_mode_raises_depth_for_the_reserve_where_old_design_was_at_the_limit():
+    # a heavily loaded span: the old rule set (U <= 1.00) accepted a thinner slab than the 0.90 rule
+    thin = one_way(lxn=5500, lyn=9000, w_LL=5.0, **AUTO)
+    assert thin["status"] == "PASS" and thin["D"] >= 190
+    assert thin["audit"]["ld_prov"] <= 0.90 * thin["audit"]["ld_max"]
+
+
+@cat("Locking")
+def test_locked_inputs_are_never_changed():
+    r = one_way(lxn=4000, lyn=9000, fck=30, fy=500, phi_bot=12, phi_top=12, phi_dist=10)
+    assert r["status"] == "PASS" and r["fck_used"] == 30 and r["fy_used"] == 500
+    assert (r["phi_bot"], r["phi_dist"]) == (12, 10) and r["reinf_short"]["phi"] == 12 and r["reinf_dist"]["phi"] == 10
+    assert r["locks"]["fck"] == 30 and r["locks"]["phi_bot"] == 12
+    # independent bottom / top bars in a continuous slab
+    r = one_way(boundary_type="Continuous", n_spans=4, lxn=4000, phi=0, phi_bot=10, phi_top=12, phi_dist=0)
+    assert r["status"] == "PASS" and (r["phi_bot"], r["phi_top"]) == (10, 12)
+    assert r["reinf_short"]["phi"] == 10 and r["reinf_short_top"]["phi"] == 12
+    # a fixed depth is a lock too
+    assert one_way(lxn=4000, lyn=9000, D_fixed=250, **AUTO)["D"] == 250
+
+
+@cat("Locking")
+def test_locked_spacing_is_audited_not_changed():
+    auto = one_way(lxn=4000, lyn=9000, **AUTO)
+    r = one_way(lxn=4000, lyn=9000, **{**AUTO, "s_fixed": 100})
+    assert r["status"] == "PASS" and r["reinf_short"]["spacing"] == 100 and r["reinf_short"]["s_locked"]
+    assert r["reinf_short"]["Ast_prov"] >= r["reinf_short"]["Ast_reqd"] / 0.90 - 1e-6
+    # an over-wide locked spacing cannot meet U_steel <= 0.90 / s <= min(3d, 300): the depth is raised, or FAIL
+    wide = one_way(lxn=4000, lyn=9000, **{**AUTO, "s_fixed": 300})
+    assert wide["status"] == "FAIL" or wide["D"] > auto["D"]
+    # fixed depth + locked spacing: the audit reports it
+    fx = one_way(lxn=4000, lyn=9000, D_fixed=200, **{**AUTO, "s_fixed": 300})
+    kinds = {k["kind"]: k for k in fx["fixed_depth"]["checks"]}
+    assert fx["reinf_short"]["spacing"] == 300 and "spacing_cap" in kinds and kinds["steel"]["util"] is not None
+    assert one_way(s_fixed=60)["status"] == "ERROR" and one_way(s_fixed=310)["status"] == "ERROR"
+    assert one_way(s_fixed=102)["status"] == "ERROR"
+
+
+@cat("Locking")
+def test_locked_phi_above_d_over_8_fails_in_fixed_mode_never_changed():
+    r = one_way(lxn=3000, phi=16, phi_dist=8, D_fixed=100)
+    kinds = {k["kind"]: k for k in r["fixed_depth"]["checks"]}
+    assert r["status"] == "FAIL" and r["phi"] == 16 and not kinds["bar_size"]["ok"]
+
+
+@cat("Fixed depth")
+def test_fixed_depth_low_margin_verdict_and_fail_thresholds():
+    seen = {"PASS": 0, VERDICT_LOW_MARGIN: 0, "FAIL": 0}
+    for D in range(100, 260, 5):
+        r = one_way(lxn=4000, lyn=9000, D_fixed=D, **AUTO)
+        v = r["verdict"]
+        seen[v] += 1
+        utils = [k["util"] for k in r["fixed_depth"]["checks"] if k["util"] is not None]
+        if v == "PASS":
+            assert r["status"] == "PASS" and max(utils) <= 0.90 + 1e-9
+        elif v == VERDICT_LOW_MARGIN:
+            assert r["status"] == "PASS" and 0.90 < max(utils) <= 1.0 + 1e-9
+            assert any("LOW MARGIN" in w for w in r["warnings"])
+        else:
+            assert r["status"] == "FAIL" and max(utils) > 1.0 or r["fixed_depth"]["failed"]
+            assert r["fixed_depth"]["suggestions"]
+    assert seen["PASS"] and seen["FAIL"]
+
+
+@cat("Fixed depth")
+def test_fixed_depth_auto_grade_steps_up_only_when_needed():
+    base = dict(lxn=4500, lyn=9000, w_LL=5.0, D_fixed=160, exposure="Mild", fy=415, phi=0, phi_dist=0)
+    auto = run_slab_design({**BASE_ONE_WAY, **base, "fck": "Auto"})
+    locked = run_slab_design({**BASE_ONE_WAY, **base, "fck": 20})
+    assert locked["fck_used"] == 20                                         # locked grade is never upgraded
+    assert auto["fck_used"] >= 20
+    if auto["fck_used"] > 20:
+        assert any("Auto concrete grade stepped" in w for w in auto["warnings"])
+        # the grade below the chosen one still leaves flexure / shear above 0.90
+        lower = run_slab_design({**BASE_ONE_WAY, **base, "fck": auto["fck_used"] - 5})
+        assert any(k["kind"] in ("flexure", "shear") and k["level"] != "pass" for k in lower["fixed_depth"]["checks"])
+    else:
+        assert all(k["level"] == "pass" for k in auto["fixed_depth"]["checks"] if k["kind"] in ("flexure", "shear"))
 
 
 if __name__ == "__main__":

@@ -42,6 +42,15 @@ MAX_D: int = 600   # mm, upper constructability cap for solid RC slabs
 D_STEP: int = 5    # mm
 MIN_BAR_SPACING: int = 75  # mm, constructability guard
 
+# Site spacing multiples (client specification): bar spacings are rounded DOWN to 25 mm multiples
+SITE_SPACING_STEP: int = 25  # mm
+SITE_SPACINGS: Tuple[int, ...] = (75, 100, 125, 150, 175, 200, 225, 250, 275, 300)  # mm c/c
+
+
+def floor_to_25(val: float) -> int:
+    """Largest multiple of 25 that is <= val (tolerant of float noise); e.g. 137 -> 125, 150 -> 150."""
+    return int(math.floor(val / 25.0 + 1e-9) * 25)
+
 
 # ---------------------------------------------------------------------------
 # 1. Exposure conditions  (Table 5.1, IS 456 Cl. 26.4.2 / Tables 3 & 5)
@@ -486,6 +495,161 @@ DDM_COLUMN_STRIP_SHARE: Dict[str, float] = {"neg_int": 0.75, "neg_ext": 1.00, "p
 
 
 # ---------------------------------------------------------------------------
+# 6g. IS 456:2000 clause reference dictionary (rendered by app.py in collapsible expanders)
+# ---------------------------------------------------------------------------
+# Each entry: clause (reference text), title, step (calculation step it belongs to) and body (Markdown with
+# $LaTeX$).  Expander label = clause_label(key) = "📜 IS 456:2000 Cl. <clause> — <title>".
+# "Table 5.6" is the Pillai & Menon table number for the development-length values (IS 456 Cl. 26.2.1).
+IS456_CLAUSES: Dict[str, Dict[str, str]] = {
+    "durability_cover": {
+        "clause": "8.2.4 & Table 5",
+        "title": "Durability and Nominal Cover",
+        "step": "materials",
+        "body": (
+            "Minimum concrete grade and nominal clear cover are set by the environmental exposure "
+            "(IS 456 Cl. 8.2.4 / Table 5 for the grade; Cl. 26.4.2 / Table 16 for the cover):\n\n"
+            "| Exposure | Min. grade | Nominal cover |\n|---|---|---|\n"
+            "| Mild | M20 | 20 mm (15 mm if $\\phi < 12$ mm, Table 16 footnote) |\n"
+            "| Moderate | M25 | 30 mm |\n"
+            "| Severe | M30 | 45 mm |\n"
+            "| Very Severe | M35 | 50 mm |\n"
+            "| Extreme | M40 | 75 mm |\n"),
+    },
+    "effective_span": {
+        "clause": "22.2",
+        "title": "Effective Span",
+        "step": "effective_span",
+        "body": (
+            "- Simply supported: $l_{eff} = \\min(l_n + d,\\; l_n + b_s)$\n"
+            "- Continuous, when $b_s > \\min(l_n/12,\\; 600\\text{ mm})$: $l_{eff} = l_n$ (interior span) and "
+            "$l_n + \\min(d/2,\\; b_s/2)$ (end span); otherwise the simply supported rule applies\n"
+            "- Cantilever: $l_{eff} = l_n + d/2$ (isolated) or $l_n$ measured from the face of the support "
+            "(continuous over the support)\n"),
+    },
+    "continuous_moments": {
+        "clause": "22.5 & Table 12",
+        "title": "Continuous One-Way Slab Moments",
+        "step": "moments",
+        "body": (
+            "Bending-moment coefficients for three or more nearly equal spans ($\\Delta l \\le 15\\,\\%$), "
+            "uniformly distributed load, moment $= (c_{DL}\\, w_{u,DL} + c_{LL}\\, w_{u,LL})\\, l^2$:\n\n"
+            "- End support: $-(w_{u,DL} + w_{u,LL})\\, l^2/24$\n"
+            "- End-span midspan: $+\\left(\\dfrac{w_{u,DL}}{12} + \\dfrac{w_{u,LL}}{10}\\right) l^2$\n"
+            "- First interior support: $-\\left(\\dfrac{w_{u,DL}}{10} + \\dfrac{w_{u,LL}}{9}\\right) l^2$\n"
+            "- Interior midspan: $+\\left(\\dfrac{w_{u,DL}}{16} + \\dfrac{w_{u,LL}}{12}\\right) l^2$\n"
+            "- Other interior supports: $-\\left(\\dfrac{w_{u,DL}}{12} + \\dfrac{w_{u,LL}}{9}\\right) l^2$\n"),
+    },
+    "deflection": {
+        "clause": "23.2.1 & Fig. 4",
+        "title": "Deflection Control (l/d)",
+        "step": "deflection",
+        "body": (
+            "$(l/d)_{max} = (l/d)_{basic} \\times k_t \\;(\\times k_c \\text{ for flat slabs})$ with "
+            "$(l/d)_{basic}$ = 7 (cantilever), 20 (simply supported), 26 (continuous). "
+            "$k_t$ is the tension-steel modification factor from Fig. 4 as a function of $p_t$ and\n\n"
+            "$$f_{st} = 0.58\\, f_y\\, \\frac{A_{st,reqd}}{A_{st,prov}}$$\n"),
+    },
+    "two_way_restrained": {
+        "clause": "24.4 & Annex D-1.1 / Table 26",
+        "title": "Two-Way Restrained Slabs",
+        "step": "two_way",
+        "body": (
+            "Applies when $l_y/l_x \\le 2.0$ on rigid supports with corners held down: "
+            "$M_{ux} = \\alpha_x\\, w_u\\, l_x^2$ and $M_{uy} = \\alpha_y\\, w_u\\, l_x^2$ per metre width, "
+            "with $\\alpha$ from Table 26 for the panel type. The reinforcement is designed in the middle strips "
+            "($0.75\\, l_y$ and $0.75\\, l_x$); each edge strip of width $0.125\\, l$ carries minimum steel.\n"),
+    },
+    "corner_torsion": {
+        "clause": "D-1.8",
+        "title": "Corner Torsion Mesh",
+        "step": "torsion",
+        "body": (
+            "Restrained slabs with discontinuous edges need torsion reinforcement at the corners: 4 layers "
+            "(top and bottom, both ways) over $0.2\\, l_x \\times 0.2\\, l_x$.\n\n"
+            "- Two discontinuous edges meet: $0.75\\, A_{st,x}^{+}$ per layer\n"
+            "- One continuous and one discontinuous edge meet: $0.375\\, A_{st,x}^{+}$ per layer\n"
+            "- Both edges continuous: no torsion mesh\n"),
+    },
+    "development_length": {
+        "clause": "26.2.1 & Table 5.6",
+        "title": "Development Length",
+        "step": "development",
+        "body": (
+            "$$L_d = \\frac{\\phi\\, \\sigma_s}{4\\, \\tau_{bd}}$$\n\n"
+            "with $\\tau_{bd}$ increased by 60 % for deformed bars in tension. Cantilever top bars run to the "
+            "free tip and are anchored at least $L_d$ into the support. (\"Table 5.6\" is the Pillai & Menon "
+            "table of $L_d/\\phi$ values.)\n"),
+    },
+    "detailing_limits": {
+        "clause": "26.5.2.1 & 26.5.2.2",
+        "title": "Minimum Steel, Maximum Bar Size and Spacing",
+        "step": "detailing",
+        "body": (
+            "- Minimum steel: $A_{st,min} = 0.12\\,\\%\\, bD$ (Fe 415 / Fe 500) or $0.15\\,\\%\\, bD$ (Fe 250)\n"
+            "- Maximum bar diameter: $\\phi \\le D/8$\n"
+            "- Maximum spacing: $\\min(3d,\\; 300\\text{ mm})$ for main bars and $\\min(5d,\\; 450\\text{ mm})$ "
+            "for distribution bars\n"),
+    },
+    "flexural_capacity": {
+        "clause": "38.1 & Annex G",
+        "title": "Flexural Capacity",
+        "step": "flexure",
+        "body": (
+            "Limiting neutral-axis depth $x_{u,max}/d = 0.53$ (Fe 250), $0.48$ (Fe 415), $0.46$ (Fe 500). "
+            "Slabs are designed as singly reinforced sections: $R = M_u/(b d^2) \\le R_{lim}$, and\n\n"
+            "$$p_t = \\frac{50 f_{ck}}{f_y}\\left[1 - \\sqrt{1 - \\frac{4.598\\, R}{f_{ck}}}\\right]$$\n"),
+    },
+    "slab_shear": {
+        "clause": "40.2.1.1 & Tables 19 / 20",
+        "title": "Shear in Solid Slabs",
+        "step": "shear",
+        "body": (
+            "$\\tau_v = V_u/(b d) \\le k\\, \\tau_c$, where $k = 1.3$ for $D \\le 150$ mm, $1.6 - 0.002\\, D$ for "
+            "$150 < D < 300$ mm and $1.0$ for $D \\ge 300$ mm ($\\tau_c$ from Table 19), and "
+            "$\\tau_v \\le 0.5\\, \\tau_{c,max}$ (Table 20).\n"),
+    },
+    "flat_slab_punching": {
+        "clause": "31.2, 31.4 & 31.6",
+        "title": "Flat Slabs and Two-Way (Punching) Shear",
+        "step": "punching",
+        "body": (
+            "The critical perimeter $b_o$ lies at $d/2$ from the column (or capital / drop-panel) face.\n\n"
+            "$$\\tau_{c2} = k_s\\,(0.25\\sqrt{f_{ck}}), \\qquad k_s = \\min(0.5 + \\beta_c,\\; 1.0), \\qquad "
+            "\\beta_c = \\frac{\\text{short side}}{\\text{long side}} \\le 1.0$$\n"),
+    },
+}
+
+# Calculation step -> clause keys shown below it (used by the dashboard)
+IS456_CLAUSE_STEPS: Dict[str, Tuple[str, ...]] = {
+    "materials": ("durability_cover",),
+    "effective_span": ("effective_span",),
+    "moments": ("continuous_moments", "two_way_restrained"),
+    "flexure": ("flexural_capacity", "detailing_limits"),
+    "deflection": ("deflection",),
+    "shear": ("slab_shear",),
+    "torsion": ("corner_torsion",),
+    "development": ("development_length",),
+    "punching": ("flat_slab_punching",),
+}
+
+
+def clause_label(key: str) -> str:
+    """Expander label for a clause, e.g. '📜 IS 456:2000 Cl. 22.2 — Effective Span'."""
+    c = IS456_CLAUSES[key]
+    return f"\U0001F4DC IS 456:2000 Cl. {c['clause']} \u2014 {c['title']}"
+
+
+def get_clause(key: str) -> Dict[str, str]:
+    """Clause record (clause, title, step, body) for ``key``; KeyError for an unknown key."""
+    return IS456_CLAUSES[key]
+
+
+def clauses_for_step(step: str) -> List[Dict[str, str]]:
+    """Clause records belonging to a calculation step (empty list for an unknown step)."""
+    return [{"key": k, **IS456_CLAUSES[k]} for k in IS456_CLAUSE_STEPS.get(step, ())]
+
+
+# ---------------------------------------------------------------------------
 # 7. Self-checks (run by test_validation.py and by:  python tables.py)
 # ---------------------------------------------------------------------------
 def run_self_checks() -> List[str]:
@@ -607,6 +771,20 @@ def run_self_checks() -> List[str]:
         check(abs(v["pos"] + 0.5 * (v["int_neg"] + v["ext_neg"]) - 1.0) <= 0.006, f"DDM end-span '{k}' statics")
     check(TABLE12_SLAB["first_interior_neg"]["DL"] > TABLE12_SLAB["other_interior_neg"]["DL"],
           "Table 12: first interior support must govern interior supports")
+
+    # --- site spacing helper and clause dictionary ---
+    check([floor_to_25(v) for v in (74.9, 75, 99.9, 137, 150, 299.9, 300, 320)] == [50, 75, 75, 125, 150, 275, 300, 300],
+          "floor_to_25 failed")
+    check(all(v % SITE_SPACING_STEP == 0 for v in SITE_SPACINGS) and SITE_SPACINGS[0] == MIN_BAR_SPACING,
+          "SITE_SPACINGS must be 25 mm multiples starting at the 75 mm minimum")
+    for key, rec in IS456_CLAUSES.items():
+        check(all(rec.get(f) for f in ("clause", "title", "step", "body")), f"IS456_CLAUSES['{key}'] incomplete")
+        check(clause_label(key).startswith("\U0001F4DC IS 456:2000 Cl. "), f"clause_label('{key}') malformed")
+    for step, keys in IS456_CLAUSE_STEPS.items():
+        check(all(k in IS456_CLAUSES for k in keys), f"IS456_CLAUSE_STEPS['{step}'] refers to an unknown clause")
+    check({c["clause"] for c in IS456_CLAUSES.values()} >= {"8.2.4 & Table 5", "22.2", "22.5 & Table 12", "23.2.1 & Fig. 4",
+          "24.4 & Annex D-1.1 / Table 26", "D-1.8", "26.2.1 & Table 5.6", "26.5.2.1 & 26.5.2.2", "38.1 & Annex G",
+          "40.2.1.1 & Tables 19 / 20", "31.2, 31.4 & 31.6"}, "IS 456 clause dictionary is missing a required clause")
 
     return fails
 

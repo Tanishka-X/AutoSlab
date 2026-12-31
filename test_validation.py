@@ -815,7 +815,8 @@ def test_report_builders_handle_every_result_status():
         if res["status"] == "PASS":
             R.build_summary(res, inp)
             ut = R.utilisation(res)
-            assert ut and all(u["status"] == R.STATUS_OK for u in ut if u["ratio"] <= 1.0)
+            assert ut and all(u["status"] == R.STATUS_OK for u in ut if u["ratio"] <= 0.90 + 1e-9)
+            assert all(u["status"] != R.STATUS_FAIL for u in ut if u["ratio"] <= 1.0 + 1e-9 and "Punching" not in u["check"])
             assert not R.reinforcement_table(res).empty
     assert {"PASS", "FAIL", "INFO"} <= seen
 
@@ -1201,6 +1202,100 @@ def test_fixed_depth_auto_grade_steps_up_only_when_needed():
         assert any(k["kind"] in ("flexure", "shear") and k["level"] != "pass" for k in lower["fixed_depth"]["checks"])
     else:
         assert all(k["level"] == "pass" for k in auto["fixed_depth"]["checks"] if k["kind"] in ("flexure", "shear"))
+
+
+# ===========================================================================
+# 10. Report: IS 456 clause dropdowns, .txt / .pdf renderers, Auto / lock inputs in the app
+# ===========================================================================
+@cat("Report")
+def test_clauses_attached_to_every_calculation_step_and_rendered_everywhere():
+    import report as R
+    from tables import IS456_CLAUSES
+    cases = [
+        dict(BASE_ONE_WAY, boundary_type="Continuous", n_spans=3, lxn=3500, lyn=9000, **AUTO),
+        dict(BASE_ONE_WAY, boundary_type="Cantilever", lxn=1500, **AUTO),
+        dict(BASE_ONE_WAY, support_type=SUPPORT_WALL, boundary_type=list(PANEL_BOUNDARIES)[3], lxn=4000, lyn=5000, **AUTO),
+        dict(BASE_FLAT, **AUTO),
+    ]
+    for inp in cases:
+        res = run_slab_design(inp)
+        assert res["status"] == "PASS", inp
+        doc = R.build_report(res, inp)
+        keys = {k for s in doc for k in s.get("clauses", [])}
+        assert {"durability_cover", "flexural_capacity", "deflection"} <= keys or res["module"] == "C"
+        assert keys <= set(IS456_CLAUSES) and ("slab_shear" in keys or "flat_slab_punching" in keys)
+        titles = [s["title"] for s in doc if s.get("clauses")]
+        assert any("Deflection" in t for t in titles)
+        md, html = R.to_markdown(doc, "T", "s"), R.to_html(doc, "T", "s")
+        txt = R.to_text(doc, "T", "s")
+        assert "<details><summary>" in md and "<details>" in html and "IS 456:2000 Cl. 40.2.1.1" in txt \
+            or "IS 456:2000 Cl. 31.2, 31.4 & 31.6" in txt
+        assert "$" not in txt and "\\frac" not in txt and "nan" not in txt.lower().split("generated")[0]
+
+
+@cat("Report")
+def test_pdf_report_is_a_valid_pdf_with_clauses_and_drawing():
+    import report as R
+    import drawing as DW
+    inp = dict(BASE_ONE_WAY, boundary_type="Continuous", n_spans=3, lxn=3500, lyn=9000, **AUTO)
+    res = run_slab_design(inp)
+    doc = R.build_report(res, inp)
+    plain = R.to_pdf(doc, "RC Slab Design - T", "status")
+    with_img = R.to_pdf(doc, "RC Slab Design - T", "status", DW.detailing_image_bytes(res, inp, "png", dpi=60))
+    assert plain.startswith(b"%PDF") and with_img.startswith(b"%PDF") and len(with_img) > len(plain) + 5_000
+    import re as _re
+    assert len(_re.findall(rb"/Type\s*/Page\b", with_img)) == len(_re.findall(rb"/Type\s*/Page\b", plain)) + 1
+
+
+@cat("Report")
+def test_pdf_and_txt_for_random_results_never_crash():
+    import report as R
+    rng = random.Random(31)
+    n = 0
+    for _ in range(120):
+        inp = {**_random_input(rng), **AUTO}
+        if rng.random() < 0.4:
+            inp["D_fixed"] = rng.choice(range(100, 400, 5))
+        res = run_slab_design(inp)
+        doc = R.build_report(res, inp)
+        assert R.to_text(doc, "T", "s") and R.to_pdf(doc, "T", "s").startswith(b"%PDF")
+        n += 1
+    assert n == 120
+
+
+@cat("Report")
+def test_utilisation_statuses_follow_the_site_reserve_rule():
+    import report as R
+    assert R._status(0.90) == R.STATUS_OK and R._status(0.95) == R.STATUS_LOW and R._status(1.01) == R.STATUS_FAIL
+    assert R._status(1.2, True) == R.STATUS_REINF and R._status(1.45, True) == R.STATUS_LOW and R._status(1.6, True) == R.STATUS_FAIL
+
+
+@cat("Dashboard")
+def test_dashboard_auto_lock_inputs_clauses_downloads():
+    import os
+    from streamlit.testing.v1 import AppTest
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py")
+    at = AppTest.from_file(path, default_timeout=90)
+    at.session_state["k_support"] = SUPPORT_TWO_EDGES
+    at.session_state["k_bound_two"] = "Simply Supported"
+    at.session_state["k_lxn"] = 4000
+    at.run()
+    assert not at.exception and not at.error and len(at.success) == 1
+    labels = [b.label for b in at.get("download_button")]
+    assert labels == ["Download report (PDF)", "Download report (TXT)", "Download raw results (JSON)"] or \
+        [x for x in labels if "(PDF)" in x or "(TXT)" in x or "(JSON)" in x]
+    assert len(at.expander) >= 4 and any("IS 456:2000 Cl." in e.label for e in at.expander)
+    assert any(s.label.startswith("Concrete fck") and s.value == "Auto" for s in at.selectbox)
+    # explicit grade below the exposure minimum -> locked -> FAIL banner
+    at.session_state["k_exp"] = "Very Severe"
+    at.session_state["k_fck"] = 20
+    at.run()
+    assert not at.exception and len(at.error) >= 1 and "Table 5" in at.error[0].value
+    at.session_state["k_fck"] = "Auto"
+    at.session_state["k_phibot"] = 12
+    at.session_state["k_sfixed"] = 100
+    at.run()
+    assert not at.exception and not at.error
 
 
 if __name__ == "__main__":

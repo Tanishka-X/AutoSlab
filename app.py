@@ -53,7 +53,8 @@ DEFAULTS: Dict[str, Any] = dict(
     k_c1=400, k_c2=400, k_H=3200, k_nspy=3, k_posx=FLAT_POSITIONS[0], k_posy=FLAT_POSITIONS[0],
     k_aeb=0.0, k_drop=False, k_proj=100, k_xd=1000, k_cap1=0, k_cap2=0, k_offset=0.0, k_lat=False,
     k_wLL=3.0, k_wFF=1.0, k_exp="Moderate", k_fck="Auto", k_fy="Auto", k_phibot="Auto", k_phitop="Auto",
-    k_phidist="Auto", k_sfixed=0, k_util=0.0, k_Dmin=0, k_cov=0,
+    k_phidist="Auto", k_sfixed=0, k_sbotshort=0, k_sbotlong=0, k_stopshort=0,
+    k_stoplong=0, k_sdist=0, k_util=0.0, k_Dmin=0, k_cov=0,
     k_Dfixed=0,
 )
 
@@ -205,10 +206,30 @@ def sidebar_inputs() -> Dict[str, Any]:
     inp["phi_bot"] = b1.selectbox("Bottom (mm)", ["Auto", 8, 10, 12, 16], key="k_phibot")
     inp["phi_top"] = b2.selectbox("Top (mm)", ["Auto", 8, 10, 12, 16], key="k_phitop")
     inp["phi_dist"] = b3.selectbox("Distrib. (mm)", ["Auto", 8, 10, 12, 16], key="k_phidist")
-    inp["s_fixed"] = sb.number_input(
-        "Main-bar spacing s_fixed (mm) \u2014 0 = Auto", min_value=0, max_value=300, step=5, key="k_sfixed",
-        help="0 = Auto (rounded down to 25 mm multiples, 75-300 mm). An entered spacing is locked and audited for "
-             "steel utilisation, deflection and s <= min(3d, 300 mm).")
+    if support == SUPPORT_COLUMN:
+        inp["s_fixed"] = sb.number_input(
+            "Main-bar spacing (mm) \u2014 0 = Auto", min_value=0, max_value=300, step=5, key="k_sfixed",
+            help="0 = Auto (rounded down to 25 mm multiples, 75-300 mm). An entered spacing is locked for every strip "
+                 "and audited for steel utilisation, deflection and s <= min(3d, 300 mm).")
+    else:
+        with sb.expander("Bar spacing (optional) \u2014 0 = Auto"):
+            st.caption("Rounded down to 25 mm multiples when Auto. An entered spacing (multiple of 5 mm, 75-300 mm) "
+                       "is locked and audited for steel utilisation, deflection and s <= min(3d, 300 mm).")
+            sp1, sp2 = st.columns(2)
+            inp["s_bot_short"] = sp1.number_input("Bottom, short span", min_value=0, max_value=300, step=5,
+                                                  key="k_sbotshort")
+            inp["s_bot_long"] = sp2.number_input("Bottom, long span", min_value=0, max_value=300, step=5,
+                                                 key="k_sbotlong",
+                                                 help="Two-way slabs only (a one-way slab has no long-span main bars).")
+            sp3, sp4 = st.columns(2)
+            inp["s_top_short"] = sp3.number_input("Extra top, short span", min_value=0, max_value=300, step=5,
+                                                  key="k_stopshort")
+            inp["s_top_long"] = sp4.number_input("Extra top, long span", min_value=0, max_value=300, step=5,
+                                                 key="k_stoplong",
+                                                 help="Two-way slabs only.")
+            inp["s_dist"] = st.number_input("Distribution", min_value=0, max_value=300, step=5, key="k_sdist",
+                                            help="One-way slabs only (spacing limit min(5d, 450 mm) also applies; "
+                                                 "300 mm absolute maximum accepted here).")
     inp["util_limit"] = sb.number_input(
         "Utilisation ratio (optional) \u2014 0 = default 0.90", min_value=0.0, max_value=1.0, step=0.05, format="%.2f",
         key="k_util",

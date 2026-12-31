@@ -8,7 +8,9 @@ Pure Python (no Streamlit import) so it can be unit-tested.  It turns the dictio
 * ``reinforcement_table``- the reinforcement schedule,
 * ``utilisation``        - safety-audit ratios (demand / capacity) with a status each,
 * ``build_calculations`` - a step-by-step calculation document (list of sections),
-* ``to_markdown`` / ``to_html`` - renderers for the downloadable report.
+* ``to_markdown`` / ``to_html`` / ``to_text`` / ``to_pdf`` - renderers for the downloadable report
+  (``to_pdf`` embeds the detailing drawing from ``drawing.py``; IS 456 clause boxes are expanded in the
+  .pdf / .txt and collapsible ``<details>`` in the HTML / Markdown / Streamlit views).
 
 A calculation document is ``[{"title": str, "blocks": [block, ...]}, ...]`` where a block is one of
 ``("p", markdown_text)``, ``("eq", [plain_text_line, ...])``, ``("table", pandas.DataFrame)`` or
@@ -25,10 +27,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
+from slab_engine import MAX_UTIL, PUNCH_STIRRUP_UTIL, VERDICT_LOW_MARGIN
+from tables import IS456_CLAUSE_STEPS, IS456_CLAUSES, clause_label
+
 Block = Tuple[str, Any]
 Section = Dict[str, Any]
 
 STATUS_OK, STATUS_REINF, STATUS_FAIL = "OK", "REINFORCEMENT REQUIRED", "FAIL"
+STATUS_LOW = "LOW MARGIN"
 
 
 # ---------------------------------------------------------------------------
@@ -93,7 +99,7 @@ def build_summary(res: Dict[str, Any], inp: Dict[str, Any]) -> List[Tuple[str, s
     else:
         vals = [v for v in m.values() if isinstance(v, (int, float))]
         out.append(("Governing design moment", fmt(max(vals) if vals else 0.0), "kN.m/m"))
-    out.append(("Concrete / steel", f"M{res['fck_used']} / Fe{inp.get('fy')}", f"cover {res['cover']} mm"))
+    out.append(("Concrete / steel", f"M{res['fck_used']} / Fe{res.get('fy_used') or inp.get('fy')}", f"cover {res['cover']} mm"))
     return out
 
 
@@ -158,27 +164,35 @@ def _ext(g: Dict[str, Any], label: str) -> Dict[str, Any]:
             "Bars": bars(g), "Ast,prov (mm2/m)": g.get("Ast_prov"), "pt,prov (%)": None}
 
 
-def _status(ratio: float, limit: float = 1.0, reinf_limit: Optional[float] = None) -> str:
-    if ratio <= limit + 1e-9:
+def _status(ratio: float, punching: bool = False) -> str:
+    """Site-reserve classification of a Demand/Capacity ratio (MAX_UTIL = 0.90)."""
+    if punching:
+        if ratio <= MAX_UTIL + 1e-9:
+            return STATUS_OK
+        if ratio <= PUNCH_STIRRUP_UTIL + 1e-9:
+            return STATUS_REINF
+        return STATUS_LOW if ratio <= 1.5 + 1e-9 else STATUS_FAIL
+    if ratio <= MAX_UTIL + 1e-9:
         return STATUS_OK
-    if reinf_limit is not None and ratio <= reinf_limit + 1e-9:
-        return STATUS_REINF
-    return STATUS_FAIL
+    return STATUS_LOW if ratio <= 1.0 + 1e-9 else STATUS_FAIL
 
 
 def utilisation(res: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Safety-audit ratios (demand / capacity); every ratio <= 1 is acceptable."""
+    """
+    Safety-audit utilisation ratios U = demand / capacity.  U <= 0.90 is OK; 0.90 < U <= 1.00 is LOW MARGIN
+    (passes the code, not the 10 % site reserve); U > 1.00 FAILS.  Punching: U = tau_v2 / tau_c2 <= 0.90, or
+    <= 1.35 with closed stirrups.
+    """
     a = res["audit"]
     out: List[Dict[str, Any]] = []
 
-    def add(name: str, demand: float, capacity: float, unit: str, rule: str,
-            limit: float = 1.0, reinf_limit: Optional[float] = None) -> None:
+    def add(name: str, demand: float, capacity: float, unit: str, rule: str, punching: bool = False) -> None:
         ratio = demand / capacity if capacity else float("inf")
         out.append({"check": name, "demand": demand, "capacity": capacity, "unit": unit,
-                    "ratio": ratio, "status": _status(ratio, limit, reinf_limit), "rule": rule})
+                    "ratio": ratio, "status": _status(ratio, punching), "rule": rule})
 
-    # flexure: worst R / R_lim of every designed section
     worst: Optional[Tuple[float, Dict[str, Any]]] = None
+    worst_s: Optional[Tuple[float, Dict[str, Any]]] = None
     sections: List[Dict[str, Any]] = []
     if res["module"] == "C":
         for ax in ("x", "y"):
@@ -190,24 +204,32 @@ def utilisation(res: Dict[str, Any]) -> List[Dict[str, Any]]:
     for f in sections:
         if f.get("R_lim") and (worst is None or f["R"] / f["R_lim"] > worst[0]):
             worst = (f["R"] / f["R_lim"], f)
+        if f.get("Ast_prov") and f.get("Ast_reqd") is not None:
+            u = f["Ast_reqd"] / f["Ast_prov"]
+            if worst_s is None or u > worst_s[0]:
+                worst_s = (u, f)
     if worst:
         f = worst[1]
         add("Flexure: R / R_lim (worst section)", f["R"], f["R_lim"], "MPa", "Singly reinforced limit, Xu <= Xu,max")
+    if worst_s:
+        f = worst_s[1]
+        add("Steel: Ast,reqd / Ast,prov (worst strip)", f["Ast_reqd"], f["Ast_prov"], "mm2/m",
+            "Ast,prov >= Ast,reqd / 0.90 (site reserve)")
 
     add("Deflection: (l/d) provided / (l/d) allowed", a["ld_prov"], a["ld_max"], "-", "IS 456 Cl. 23.2.1")
     if res["module"] in ("A", "B"):
-        add("Shear: tau_v / (k tau_c)", a["tau_v"], a["k_tau_c"], "MPa", "IS 456 Cl. 40.2 and Cl. 40.2.1.1")
-        add("Shear: tau_v / tau_c,max", a["tau_v"], a["tau_max_limit"], "MPa", "IS 456 Table 20")
+        add("Shear: tau_v / min(k tau_c, 0.5 tau_c,max)", a["tau_v"], min(a["k_tau_c"], a["tau_max_limit"]), "MPa",
+            "IS 456 Cl. 40.2 / 40.2.1.1, Tables 19 and 20")
     else:
         add("Thickness: D required / D provided", a["D_req_C1"], a["D_provided"], "mm", "IS 456 Cl. 31.2.1")
         p = (res.get("punching") or {}).get("column")
         if p:
             add("Punching at column: tau_v2 / tau_c2", p["tau_v2"], p["tau_c2"], "MPa",
-                "IS 456 Cl. 31.6 (1.0-1.5: shear reinforcement)", 1.0, 1.5)
+                "IS 456 Cl. 31.6 (<= 0.90; <= 1.35 with closed stirrups)", True)
         e = (res.get("punching") or {}).get("drop_edge")
         if e:
             add("Punching at drop-panel edge: tau_v2 / tau_c2", e["tau_v2"], e["tau_c2"], "MPa",
-                "IS 456 Cl. 31.6 (1.0-1.5: shear reinforcement)", 1.0, 1.5)
+                "IS 456 Cl. 31.6 (<= 0.90; <= 1.35 with closed stirrups)", True)
     return out
 
 
@@ -245,7 +267,9 @@ def fixed_depth_table(res: Dict[str, Any]) -> pd.DataFrame:
         unit = f" {k['unit']}" if k.get("unit") not in (None, "", "-") else ""
         rows.append({"Check": k["name"], "Actual": f"{_short(k['actual'])}{unit}",
                      "Requirement": f"{k['relation']} {_short(k['allowable'])}{unit}",
-                     "Result": "PASS" if k["ok"] else "FAIL", "Note": k.get("note", "")})
+                     "U": "" if k.get("util") is None else f"{k['util']:.2f}",
+                     "Result": ("LOW MARGIN" if k.get("level") == "low_margin" else ("PASS" if k["ok"] else "FAIL")),
+                     "Note": k.get("note", "")})
     return pd.DataFrame(rows)
 
 
@@ -254,8 +278,11 @@ def fixed_depth_blocks(res: Dict[str, Any]) -> List[Block]:
     blocks: List[Block] = []
     if fd.get("checks"):
         n_fail = len(fd.get("failed", []))
+        n_low = len(fd.get("low_margin", []))
         blocks.append(("p", (f"**{n_fail} of {len(fd['checks'])} checks FAIL** at the fixed depth D = {fd['D_fixed']} mm."
-                             if n_fail else f"**All {len(fd['checks'])} checks PASS** at the fixed depth D = {fd['D_fixed']} mm.")))
+                             if n_fail else (f"**{res.get('verdict', VERDICT_LOW_MARGIN)}** at the fixed depth D = {fd['D_fixed']} mm: "
+                                             f"{n_low} check(s) have 0.90 < U <= 1.00 (less than the 10 % site reserve)."
+                                             if n_low else f"**All {len(fd['checks'])} checks PASS (U <= 0.90)** at the fixed depth D = {fd['D_fixed']} mm."))))
         blocks.append(("table", fixed_depth_table(res)))
         if fd.get("phi_tried"):
             blocks.append(("p", f"Bar diameters tried (mm): {', '.join(str(b) for b in fd['phi_tried'])}; "
@@ -280,17 +307,30 @@ INPUT_LABELS = [
     ("lateral_loads", "Lateral loads on the frame"), ("beam_depth", "Supporting beam depth (mm)"),
     ("alpha_bm", "Beam/slab stiffness alpha_bm"),
     ("w_LL", "Live load w_LL (kN/m2)"), ("w_FF", "Floor finish / partitions w_FF (kN/m2)"),
-    ("exposure", "Exposure condition"), ("fck", "Concrete grade requested fck (MPa)"), ("fy", "Steel grade fy (MPa)"),
-    ("phi", "Main bar diameter requested (mm)"), ("phi_dist", "Distributor bar diameter (mm)"),
+    ("exposure", "Exposure condition"), ("fck", "Concrete grade fck (MPa)"), ("fy", "Steel grade fy (MPa)"),
+    ("phi_bot", "Bottom bar diameter phi_bot (mm)"), ("phi_top", "Top bar diameter phi_top (mm)"),
+    ("phi_dist", "Distribution bar diameter phi_dist (mm)"), ("s_fixed", "Fixed main-bar spacing s_fixed (mm)"),
     ("D_min", "Minimum overall depth (mm) [override]"), ("cover_override", "Cover override (mm) [override]"),
     ("D_fixed", "Desired slab thickness D_fixed (mm) [fixed-depth design]"),
 ]
+
+
+AUTO_KEYS = ("fck", "fy", "phi_bot", "phi_top", "phi_dist", "s_fixed")
+
+
+def _is_auto(v: Any) -> bool:
+    return v is None or v == "" or v == 0 or (isinstance(v, str) and v.strip().lower() in ("auto", "0"))
 
 
 def inputs_table(inp: Dict[str, Any]) -> pd.DataFrame:
     rows = []
     for key, label in INPUT_LABELS:
         v = inp.get(key)
+        if key in AUTO_KEYS:
+            if key in ("phi_bot", "phi_top") and v in (None, "", 0) and inp.get("phi"):
+                v = inp["phi"]                           # legacy single main-bar input
+            rows.append({"Input": label, "Value": "Auto" if _is_auto(v) else fmt(v)})
+            continue
         if v is None or (key in ("D_min", "D_fixed", "cover_override", "drop_projection", "xd", "cap_c1", "cap_c2", "alpha_edge_beam",
                                  "column_offset_pct", "beam_depth", "alpha_bm") and not v):
             continue
@@ -321,7 +361,8 @@ def _deflection_block(a: Dict[str, Any], span_text: str) -> List[Block]:
         f"(l/d)max  = (l/d)basic x kt{kc_txt} = {fmt(a['ld_basic'], 1)} x {fmt(a['kt'], 3)}"
         f"{(' x ' + fmt(kc)) if kc is not None else ''} = {fmt(a['ld_max'])}",
         f"(l/d)prov = {span_text} = {fmt(a['ld_prov'])}   ->  "
-        f"{'OK (<= (l/d)max)' if a['ld_prov'] <= a['ld_max'] + 1e-9 else 'NOT OK (> (l/d)max)'}",
+        f"U = {fmt(a['ld_prov'] / a['ld_max'], 3)}  ->  "
+        f"{'OK (U <= 0.90)' if a['ld_prov'] <= MAX_UTIL * a['ld_max'] + 1e-9 else ('LOW MARGIN (0.90 < U <= 1.00)' if a['ld_prov'] <= a['ld_max'] + 1e-9 else 'NOT OK (U > 1.00)')}",
     ])]
 
 
@@ -336,7 +377,9 @@ def _shear_block(res: Dict[str, Any]) -> List[Block]:
             f"tau_c = {fmt(a['tau_c'], 3)} MPa (IS 456 Table 19);  slab factor k = {fmt(a['k'], 2)}  ->  "
             f"k tau_c = {fmt(a['k_tau_c'], 3)} MPa",
             f"tau_c,max = {fmt(a['tau_max_limit'], 2)} MPa (Table 20);  "
-            f"{'OK: tau_v <= k tau_c' if a['tau_v'] <= a['k_tau_c'] else 'NOT OK: tau_v > k tau_c'}",
+            f"U = tau_v / min(k tau_c, tau_c,max) = {fmt(a['tau_v'] / min(a['k_tau_c'], a['tau_max_limit']), 3)}  ->  "
+            + ("OK (U <= 0.90)" if a["tau_v"] <= MAX_UTIL * min(a["k_tau_c"], a["tau_max_limit"]) + 1e-9 else
+               ("LOW MARGIN (0.90 < U <= 1.00)" if a["tau_v"] <= min(a["k_tau_c"], a["tau_max_limit"]) + 1e-9 else "NOT OK (U > 1.00)")),
         ]),
     ]
 
@@ -365,12 +408,14 @@ def _loads_block(res: Dict[str, Any], inp: Dict[str, Any]) -> List[Block]:
 
 
 def _materials_block(res: Dict[str, Any], inp: Dict[str, Any]) -> List[Block]:
-    notes = [w for w in res.get("warnings", []) if w.startswith(("Concrete grade upgraded", "Nominal cover"))]
+    notes = [w for w in res.get("warnings", []) if w.startswith(("Concrete grade", "Nominal cover", "Steel grade", "Auto "))]
     dx = res["dx"]
     blocks: List[Block] = [("eq", [
         f"Exposure: {inp.get('exposure')}  ->  fck used = M{res['fck_used']},  nominal cover c = {res['cover']} mm",
-        f"Main bar phi = {res['phi']} mm;  d (x) = D - c - phi/2 = {fmt(res['D'], 0)} - {res['cover']} - "
-        f"{res['phi']}/2 = {fmt(dx, 0)} mm"
+        f"Bars: bottom phi = {res['phi']} mm"
+        + (f", top phi = {res['phi_top']} mm" if res.get("phi_top") else "")
+        + (f", distribution phi = {res['phi_dist']} mm" if res.get("phi_dist") else "")
+        + f";  d (x) = D - c - phi/2 = {fmt(res['D'], 0)} - {res['cover']} - {res['phi']}/2 = {fmt(dx, 0)} mm"
         + (f";  d (y) = {fmt(res['dy'], 0)} mm" if res.get("dy") is not None else ""),
     ])]
     if notes:
@@ -379,7 +424,7 @@ def _materials_block(res: Dict[str, Any], inp: Dict[str, Any]) -> List[Block]:
 
 
 def _calc_one_way(res: Dict[str, Any], inp: Dict[str, Any]) -> List[Section]:
-    a, fck, fy = res["audit"], res["fck_used"], inp["fy"]
+    a, fck, fy = res["audit"], res["fck_used"], res.get("fy_used") or inp["fy"]
     cant = "Cantilever" in res["classification"]
     secs: List[Section] = [
         {"title": "1. Materials, cover and effective depth", "blocks": _materials_block(res, inp)},
@@ -411,7 +456,7 @@ def _calc_one_way(res: Dict[str, Any], inp: Dict[str, Any]) -> List[Section]:
 
 
 def _calc_two_way(res: Dict[str, Any], inp: Dict[str, Any]) -> List[Section]:
-    a, fck, fy = res["audit"], res["fck_used"], inp["fy"]
+    a, fck, fy = res["audit"], res["fck_used"], res.get("fy_used") or inp["fy"]
     al, m = res["alphas"], res["moments"]
     secs: List[Section] = [
         {"title": "1. Materials, cover and effective depths", "blocks": _materials_block(res, inp)},
@@ -518,18 +563,49 @@ def _calc_flat(res: Dict[str, Any], inp: Dict[str, Any]) -> List[Section]:
 
 
 def _punch_text(p: Dict[str, Any]) -> str:
-    return {"PASS": "OK, no shear reinforcement needed",
-            "REINF": "tau_c2 < tau_v2 <= 1.5 tau_c2: shear reinforcement required",
+    if p.get("status") == "REINF" and p.get("low_margin"):
+        return "1.35 tau_c2 < tau_v2 <= 1.5 tau_c2: closed stirrups required, LOW MARGIN"
+    return {"PASS": "OK (U <= 0.90), no shear reinforcement needed",
+            "REINF": "0.90 tau_c2 < tau_v2 <= 1.35 tau_c2: closed stirrups required",
             }.get(p.get("status"), "FAIL: tau_v2 > 1.5 tau_c2, increase thickness / column size")
+
+
+# step -> clause keys, by section-title keyword (steps come from tables.IS456_CLAUSE_STEPS)
+_TITLE_STEPS = (("Materials", ("materials",)), ("Effective span", ("effective_span", "moments")),
+                ("Spans, aspect", ("effective_span", "moments")), ("Flexural design", ("flexure",)),
+                ("Strip reinforcement", ("flexure",)), ("Deflection", ("deflection",)),
+                ("Shear check", ("shear",)), ("Detailing: edge strips", ("torsion",)),
+                ("Anchorage", ("development",)), ("Punching", ("punching",)))
+
+
+def attach_clauses(secs: List[Section], module: str = "") -> List[Section]:
+    """Add ``section["clauses"]`` (clause keys of tables.IS456_CLAUSES) to every section that has a clause."""
+    for s in secs:
+        keys: List[str] = []
+        for word, steps in _TITLE_STEPS:
+            if word in s["title"]:
+                for step in steps:
+                    for k in IS456_CLAUSE_STEPS.get(step, ()):
+                        if k not in keys:
+                            keys.append(k)
+        if module == "A" and "Effective span" in s["title"]:
+            keys = [k for k in keys if k != "two_way_restrained"]
+        if module == "B" and "Spans, aspect" in s["title"]:
+            keys = [k for k in keys if k != "continuous_moments"]
+        if keys:
+            s["clauses"] = keys
+    return secs
 
 
 def build_calculations(res: Dict[str, Any], inp: Dict[str, Any]) -> List[Section]:
     """Step-by-step calculation sections for a PASS result."""
     if res["module"] == "A":
-        return _calc_one_way(res, inp)
-    if res["module"] == "B":
-        return _calc_two_way(res, inp)
-    return _calc_flat(res, inp)
+        secs = _calc_one_way(res, inp)
+    elif res["module"] == "B":
+        secs = _calc_two_way(res, inp)
+    else:
+        secs = _calc_flat(res, inp)
+    return attach_clauses(secs, res["module"])
 
 
 # ---------------------------------------------------------------------------
@@ -556,14 +632,21 @@ def build_report(res: Dict[str, Any], inp: Dict[str, Any], title: str = "RC Slab
         secs.append({"title": label, "blocks": blocks})
         return secs
     if fixed_full:
-        verdict = ("all checks satisfied at the fixed depth" if status == "PASS"
+        verdict = ((f"**{res.get('verdict')}** - every check satisfied at the fixed depth" if res.get("verdict") != "PASS"
+                    else "all checks satisfied (U <= 0.90) at the fixed depth") if status == "PASS"
                    else "**FAILS the audit at the fixed depth** (best schedule found is shown; see the fixed-depth audit)")
         head = (f"**{res['classification']}** - {verdict} **D = {res['D']} mm**, "
                 f"factored load **wu = {fmt(res['wu'])} kN/m2**.")
     else:
-        head = (f"**{res['classification']}** - all checks satisfied. Overall depth **D = {res['D']} mm**, "
+        head = (f"**{res['classification']}** - all checks satisfied with every utilisation <= 0.90. "
+                f"Overall depth **D = {res['D']} mm**, "
                 f"factored load **wu = {fmt(res['wu'])} kN/m2**.")
-    secs.append({"title": "Result", "blocks": [("p", head), ("table", reinforcement_table(res))]})
+    blocks_r: List[Block] = [("p", head)]
+    if res.get("locks"):
+        blocks_r.append(("p", "Inputs on Auto are selected by the engine; any explicit value is locked. "
+                              + "; ".join(f"{k} = {v}" for k, v in res["locks"].items())))
+    blocks_r.append(("table", reinforcement_table(res)))
+    secs.append({"title": "Result", "blocks": blocks_r})
     secs += build_calculations(res, inp)
     ut = utilisation(res)
     secs.append({"title": "Safety audit", "blocks": [("table", pd.DataFrame([
@@ -593,6 +676,44 @@ def _md_table(df: pd.DataFrame) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# IS 456 clause text (LaTeX -> readable plain text for the .pdf / .txt)
+# ---------------------------------------------------------------------------
+_SYMBOLS = {"\\phi": "\u03c6", "\\tau": "\u03c4", "\\sigma": "\u03c3", "\\alpha": "\u03b1", "\\beta": "\u03b2",
+            "\\Delta": "\u0394", "\\times": "\u00d7", "\\le": "\u2264", "\\ge": "\u2265", "\\min": "min",
+            "\\left": "", "\\right": "", "\\qquad": "  ", "\\quad": " ", "\\,": " ", "\\;": " ", "\\!": ""}
+
+
+def latex_to_text(src: str) -> str:
+    """Small LaTeX subset (the clause dictionary) -> readable Unicode text."""
+    t = src.replace("$$", "\n").replace("$", "")
+    for _ in range(3):
+        t = re.sub(r"_\{([^{}]*)\}", r"_\1", t)
+        t = re.sub(r"\^\{([^{}]*)\}", r"^\1", t)
+        t = re.sub(r"\\text\{([^{}]*)\}", r"\1", t)
+    for k in sorted(_SYMBOLS, key=len, reverse=True):
+        t = t.replace(k, _SYMBOLS[k])
+    for _ in range(6):                                           # innermost-first brace groups
+        t = re.sub(r"\\d?frac\{([^{}]*)\}\{([^{}]*)\}", lambda m: f"({m.group(1).strip()})/({m.group(2).strip()})", t)
+        t = re.sub(r"\\sqrt\{([^{}]*)\}", lambda m: "\u221a(" + m.group(1) + ")", t)
+    t = t.replace("{", "").replace("}", "").replace("\\", "")
+    t = re.sub(r"[ \t]+", " ", t)
+    return re.sub(r"\n{3,}", "\n\n", t).strip()
+
+
+def clause_blocks(section: Section) -> List[Tuple[str, str]]:
+    """[(label, plain-text body)] for the IS 456 clauses of a section."""
+    return [(clause_label(k).replace("\U0001f4dc ", ""), latex_to_text(IS456_CLAUSES[k]["body"]))
+            for k in section.get("clauses", [])]
+
+
+def _clause_md(section: Section) -> List[str]:
+    out: List[str] = []
+    for k in section.get("clauses", []):
+        out += [f"<details><summary>{clause_label(k)}</summary>", "", IS456_CLAUSES[k]["body"], "", "</details>", ""]
+    return out
+
+
 def to_markdown(sections: List[Section], title: str, status_line: str = "") -> str:
     now = _dt.datetime.now().strftime("%d %b %Y %H:%M")
     out = [f"# {title}", f"_Generated {now}_", ""]
@@ -609,7 +730,32 @@ def to_markdown(sections: List[Section], title: str, status_line: str = "") -> s
                 out += [_md_table(content), ""]
             elif kind == "list":
                 out += [f"- {x}" for x in content if x] + [""]
+        out += _clause_md(s)
     out += ["---", f"_{DISCLAIMER}_", ""]
+    return "\n".join(out)
+
+
+def to_text(sections: List[Section], title: str, status_line: str = "") -> str:
+    """Plain-text report (.txt): tables as aligned columns, IS 456 clauses written out in full."""
+    now = _dt.datetime.now().strftime("%d %b %Y %H:%M")
+    out = [title.upper(), "=" * len(title), f"Generated {now}", ""]
+    if status_line:
+        out += [status_line, ""]
+    for s in sections:
+        out += [s["title"], "-" * len(s["title"])]
+        for kind, content in s["blocks"]:
+            if kind == "p":
+                out += [content.replace("**", ""), ""]
+            elif kind == "eq":
+                out += ["    " + line for line in content] + [""]
+            elif kind == "table":
+                if not content.empty:
+                    out += [content.to_string(index=False), ""]
+            elif kind == "list":
+                out += [f"  * {x.replace('**', '')}" for x in content if x] + [""]
+        for label, body in clause_blocks(s):
+            out += [f"[{label}]", *("    " + ln for ln in body.splitlines()), ""]
+    out += ["-" * 60, DISCLAIMER, ""]
     return "\n".join(out)
 
 
@@ -626,6 +772,7 @@ h1{font-size:1.6rem;margin-bottom:.2rem} h2{font-size:1.15rem;margin-top:1.8rem;
 pre{background:#f3f5f7;padding:10px 12px;border-radius:6px;overflow-x:auto;font-size:.85rem}
 table{border-collapse:collapse;width:100%;font-size:.85rem;margin:.5rem 0} th,td{border:1px solid #c9d1d9;padding:4px 8px;text-align:left}
 th{background:#eef1f4} .status{font-weight:600;padding:8px 12px;border-radius:6px;background:#e7f4ea;display:inline-block}
+details{margin:.6rem 0;border:1px solid #c9d1d9;border-radius:6px;padding:.3rem .7rem;background:#fafbfc} summary{cursor:pointer;font-weight:600}
 .disc{color:#57606a;font-size:.8rem;margin-top:2rem;border-top:1px solid #c9d1d9;padding-top:.6rem}
 @media print{body{max-width:none;margin:0} h2{break-after:avoid} table,pre{break-inside:avoid}}
 """
@@ -649,5 +796,136 @@ def to_html(sections: List[Section], title: str, status_line: str = "") -> str:
                 h.append(content.to_html(index=False, escape=True, border=0))
             elif kind == "list":
                 h.append("<ul>" + "".join(f"<li>{_inline_html(x)}</li>" for x in content if x) + "</ul>")
+        for label, body in clause_blocks(s):
+            h.append(f"<details><summary>{_html.escape(label)}</summary><pre>{_html.escape(body)}</pre></details>")
     h.append(f"<div class='disc'>{_html.escape(DISCLAIMER)}</div></body></html>")
     return "".join(h)
+
+
+# ---------------------------------------------------------------------------
+# PDF (fpdf2) with the embedded detailing drawing
+# ---------------------------------------------------------------------------
+def _font_dir() -> str:
+    import os
+    import matplotlib
+    return os.path.join(matplotlib.get_data_path(), "fonts", "ttf")
+
+
+def to_pdf(sections: List[Section], title: str, status_line: str = "", drawing_png: Optional[bytes] = None) -> bytes:
+    """
+    A4 PDF report (fpdf2).  Unicode text uses the DejaVu fonts that ship with matplotlib, so phi, tau, <=
+    and so on print correctly.  IS 456 clauses are written out under their step; the detailing drawing (PNG
+    bytes from ``drawing.detailing_image_bytes``) is placed on its own landscape page.
+    """
+    import io
+    import os
+    from fpdf import FPDF
+    from fpdf.enums import XPos, YPos
+    from fpdf.fonts import FontFace
+
+    fd = _font_dir()
+    pdf = FPDF(orientation="P", unit="mm", format="A4")
+    pdf.set_auto_page_break(True, margin=14)
+    pdf.set_margins(14, 14, 14)
+    for style, fn in (("", "DejaVuSans.ttf"), ("B", "DejaVuSans-Bold.ttf"), ("I", "DejaVuSans-Oblique.ttf")):
+        pdf.add_font("DejaVu", style, os.path.join(fd, fn))
+    pdf.add_font("DejaVuMono", "", os.path.join(fd, "DejaVuSansMono.ttf"))
+    pdf.set_title(title)
+    pdf.add_page()
+    W = pdf.w - pdf.l_margin - pdf.r_margin
+
+    def ln(text: str, font=("DejaVu", "", 9.5), h: float = 4.8, color=(0, 0, 0), x: Optional[float] = None) -> None:
+        pdf.set_font(*font)
+        pdf.set_text_color(*color)
+        pdf.set_x(pdf.l_margin if x is None else x)
+        pdf.multi_cell(0, h, text, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+
+    def rich(text: str) -> None:                       # **bold** segments
+        pdf.set_x(pdf.l_margin)
+        pdf.set_text_color(0, 0, 0)
+        parts = re.split(r"(\*\*.+?\*\*)", text)
+        pdf.set_font("DejaVu", "", 9.5)
+        for part in parts:
+            if part.startswith("**") and part.endswith("**"):
+                pdf.set_font("DejaVu", "B", 9.5)
+                pdf.write(4.8, part[2:-2])
+                pdf.set_font("DejaVu", "", 9.5)
+            else:
+                pdf.write(4.8, part.replace("`", ""))
+        pdf.ln(5.6)
+
+    ln(title, ("DejaVu", "B", 16), 8)
+    ln(f"Generated {_dt.datetime.now().strftime('%d %b %Y %H:%M')}", ("DejaVu", "", 8.5), 4.5, (90, 90, 90))
+    if status_line:
+        pdf.ln(1.5)
+        ln(status_line, ("DejaVu", "B", 10.5), 6, (20, 100, 50))
+    pdf.ln(2)
+    for s in sections:
+        if pdf.get_y() > pdf.h - 40:
+            pdf.add_page()
+        pdf.ln(2)
+        ln(s["title"], ("DejaVu", "B", 12), 6.5, (20, 50, 100))
+        y = pdf.get_y()
+        pdf.set_draw_color(180, 190, 200)
+        pdf.line(pdf.l_margin, y, pdf.l_margin + W, y)
+        pdf.ln(1.5)
+        for kind, content in s["blocks"]:
+            if kind == "p":
+                rich(content)
+            elif kind == "eq":
+                pdf.set_fill_color(243, 245, 247)
+                pdf.set_font("DejaVuMono", "", 7.6)
+                pdf.set_text_color(0, 0, 0)
+                for line in content:
+                    pdf.set_x(pdf.l_margin)
+                    pdf.multi_cell(W, 4.1, line, fill=True, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+                pdf.ln(1.5)
+            elif kind == "table" and not content.empty:
+                pdf.set_font("DejaVu", "", 7.6)
+                pdf.set_text_color(0, 0, 0)
+                cols = [str(c) for c in content.columns]
+                lens = [max([len(str(c))] + [min(len(str(v)), 48) for v in content[c]]) + 2 for c in content.columns]
+                tot = float(sum(lens))
+                widths = tuple(max(W * l_ / tot, 12.0) for l_ in lens)
+                scale = W / sum(widths)
+                widths = tuple(w_ * scale for w_ in widths)
+                with pdf.table(col_widths=widths, text_align="LEFT", line_height=4.2, first_row_as_headings=True,
+                               headings_style=FontFace(emphasis="BOLD", fill_color=(232, 237, 242))) as tbl:
+                    row = tbl.row()
+                    for c in cols:
+                        row.cell(c)
+                    for _, r_ in content.iterrows():
+                        row = tbl.row()
+                        for v in r_:
+                            row.cell(str(v))
+                pdf.ln(2)
+            elif kind == "list":
+                for x in content:
+                    if x:
+                        pdf.set_x(pdf.l_margin + 3)
+                        pdf.set_font("DejaVu", "", 9.2)
+                        pdf.set_text_color(0, 0, 0)
+                        pdf.multi_cell(W - 3, 4.6, "\u2022 " + x.replace("**", ""), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+                pdf.ln(1.5)
+        for label, body in clause_blocks(s):
+            pdf.set_fill_color(240, 244, 250)
+            pdf.set_x(pdf.l_margin)
+            pdf.set_font("DejaVu", "B", 8.6)
+            pdf.set_text_color(20, 50, 100)
+            pdf.multi_cell(W, 4.6, label, fill=True, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+            pdf.set_font("DejaVu", "", 8.2)
+            pdf.set_text_color(40, 40, 40)
+            pdf.multi_cell(W, 4.2, body, fill=True, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+            pdf.ln(2)
+    pdf.ln(3)
+    ln(DISCLAIMER, ("DejaVu", "I", 8), 4.2, (90, 90, 90))
+    if drawing_png:
+        pdf.add_page(orientation="L")
+        ln("Reinforcement detailing drawing", ("DejaVu", "B", 12), 7, (20, 50, 100))
+        avail_w = pdf.w - pdf.l_margin - pdf.r_margin
+        avail_h = pdf.h - pdf.get_y() - 12
+        from PIL import Image
+        iw, ih = Image.open(io.BytesIO(drawing_png)).size
+        scale = min(avail_w / iw, avail_h / ih)
+        pdf.image(io.BytesIO(drawing_png), x=pdf.l_margin, y=pdf.get_y() + 1, w=iw * scale, h=ih * scale)
+    return bytes(pdf.output())

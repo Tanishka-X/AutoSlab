@@ -330,13 +330,17 @@ INPUT_LABELS = [
     ("w_LL", "Live load w_LL (kN/m2)"), ("w_FF", "Floor finish / partitions w_FF (kN/m2)"),
     ("exposure", "Exposure condition"), ("slab_ref", "Slab / project reference"), ("util_limit", "Utilisation ratio limit (blank = 0.90)"), ("fck", "Concrete grade fck (MPa)"), ("fy", "Steel grade fy (MPa)"),
     ("phi_bot", "Bottom bar diameter phi_bot (mm)"), ("phi_top", "Top bar diameter phi_top (mm)"),
-    ("phi_dist", "Distribution bar diameter phi_dist (mm)"), ("s_fixed", "Fixed main-bar spacing s_fixed (mm)"),
+    ("phi_dist", "Distribution bar diameter phi_dist (mm)"), ("s_fixed", "Fixed main-bar spacing s_fixed (mm) [flat slab]"),
+    ("s_bot_short", "Spacing - main bottom, short span (mm)"), ("s_bot_long", "Spacing - main bottom, long span (mm)"),
+    ("s_top_short", "Spacing - extra top, short span (mm)"), ("s_top_long", "Spacing - extra top, long span (mm)"),
+    ("s_dist", "Spacing - distribution (mm)"),
     ("D_min", "Minimum overall depth (mm) [override]"), ("cover_override", "Cover override (mm) [override]"),
     ("D_fixed", "Desired slab thickness D_fixed (mm) [fixed-depth design]"),
 ]
 
 
-AUTO_KEYS = ("util_limit", "fck", "fy", "phi_bot", "phi_top", "phi_dist", "s_fixed")
+AUTO_KEYS = ("util_limit", "fck", "fy", "phi_bot", "phi_top", "phi_dist", "s_fixed",
+             "s_bot_short", "s_bot_long", "s_top_short", "s_top_long", "s_dist")
 
 
 def _is_auto(v: Any) -> bool:

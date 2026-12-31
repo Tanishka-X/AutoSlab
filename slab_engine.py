@@ -26,6 +26,15 @@ Layout
     7. routing + controller    run_slab_design
 
 Every auto-design loop is bounded by MAX_D (600 mm) in D_STEP (5 mm) steps.
+
+Site-reserve rule (client upgrade)
+----------------------------------
+MAX_UTIL = 0.90: Demand/Capacity <= 0.90 on every governing check (U_flex = R/R_lim, U_steel =
+Ast,reqd/Ast,prov, U_defl, U_shear, U_punch).  Spacing is rounded DOWN to multiples of 25 mm (>= 75 mm).
+Inputs: D_fixed, fck, fy, phi_bot, phi_top, phi_dist, s_fixed - 0 / "Auto" = automatic, any explicit value is
+LOCKED (never changed; a violated code limit is reported as FAIL, never silently corrected).  Fixed-depth
+mode classes each check PASS (U <= 0.90), LOW MARGIN (0.90 < U <= 1.00, verdict "PASS (Low Margin -
+<10% Site Reserve)") or FAIL (U > 1.00).  ``status`` stays "PASS"/"FAIL"; ``verdict`` carries the detail.
 """
 
 from __future__ import annotations
@@ -44,12 +53,14 @@ from tables import (
     EXPOSURE_RULES,
     MAX_D,
     MIN_BAR_SPACING,
+    SITE_SPACING_STEP,
     PANEL_BOUNDARIES,
     STANDARD_BARS,
     SUPPORTED_FCK,
     SUPPORTED_FY,
     TABLE12_SLAB,
     TWO_SPAN_ELASTIC,
+    floor_to_25,
     get_exposure_requirements,
     get_flexure_limits,
     get_kt,
@@ -95,12 +106,23 @@ FIRST_INTERIOR_SHEAR_FACTOR = 1.15       # conservative, end-span first interior
 FLAT_SLAB_MIN_D = 125                    # mm, rulebook C1
 TOL = 1e-9
 
+# --- Site-reserve rule (client upgrade) -------------------------------------------------------------
+# Demand / Capacity <= MAX_UTIL on every governing check (a 10 % reserve for site tolerances).
+MAX_UTIL = 0.90
+PUNCH_STIRRUP_UTIL = 1.5 * MAX_UTIL      # 1.35: tau_v2 / tau_c2 limit when closed stirrups are provided
+VERDICT_PASS = "PASS"
+VERDICT_LOW_MARGIN = "PASS (Low Margin — <10% Site Reserve)"
+AUTO_PHI_START = 10                      # Auto bar diameter starts at 10 mm (8 mm if 10 mm > D/8)
+AUTO_PHI_DIST_START = 8
+MAX_SPACING_CAP = 300                    # mm, IS 456 Cl. 26.3.3 / 26.5.2.2 absolute cap
+
 
 # ---------------------------------------------------------------------------
 # 1. Helpers
 # ---------------------------------------------------------------------------
 DROP_PROJECTION_DEFAULT = 100.0     # mm below the slab soffit (Pillai & Menon Sec. 11.4.2, Fig. 11.28b)
 DROP_PROJECTION_MIN_FRACTION = 0.25  # projection is never taken below 0.25 D
+SITE_MIN_REPORT = 25                 # mm, smallest spacing reported for a congested (flagged) layer
 D_FIXED_MIN = 80                     # mm, smallest accepted Desired Slab Thickness (fixed-depth mode)
 
 # Fixed-depth mode switches the sizing helpers into "diagnostic" mode: they stop reporting
@@ -162,6 +184,42 @@ def step_phi_for_depth(phi: int, D: float) -> Optional[int]:
     return smaller[-1] if smaller else None
 
 
+def _phi_options(locked: int, D: float, auto_start: int) -> List[int]:
+    """Bar sizes to try for one bar group: only the locked size, or the Auto sizes (>= auto_start, phi <= D/8)."""
+    if locked:
+        return [int(locked)]
+    allowed = bars_up_to(D)
+    opts = [b for b in allowed if b >= auto_start]
+    return opts if opts else allowed[-1:]
+
+
+def _phi_combos(c: Dict[str, Any], D: float) -> List[Dict[str, int]]:
+    """
+    Candidate (phi_bot, phi_top) pairs for the current D, cheapest first; ``dist`` is 0 for Auto (the sizing
+    helper starts at 8 mm and steps up only if the spacing would be < 75 mm) or the locked diameter.  Locked
+    groups never change; Auto groups step up independently.
+    """
+    bots = _phi_options(c["phi_bot"], D, AUTO_PHI_START)
+    if c.get("top_used", True):
+        tops = _phi_options(c["phi_top"], D, AUTO_PHI_START)
+        pairs = [(b, t) for b in bots for t in tops]
+    else:
+        pairs = [(b, b) for b in bots]
+    pairs.sort(key=lambda bt: (bt[0] + bt[1], bt[0]))
+    return [{"bot": b, "top": t, "dist": int(c["phi_dist"])} for b, t in pairs]
+
+
+def _phi_violation(c: Dict[str, Any], ph: Dict[str, int], D: float) -> Optional[str]:
+    """A LOCKED bar larger than D/8 (IS 456 Cl. 26.5.2.2) - never silently changed."""
+    for key, name in (("bot", "bottom"), ("top", "top"), ("dist", "distribution")):
+        if key == "top" and not c.get("top_used", True):
+            continue
+        locked = c[f"phi_{key}"]
+        if locked and locked > D / 8.0 + TOL:
+            return f"locked {name} bar phi {locked} mm > D/8 = {D / 8.0:.1f} mm (IS 456 Cl. 26.5.2.2)"
+    return None
+
+
 def _dedupe(items: List[str]) -> List[str]:
     seen, out = set(), []
     for s in items:
@@ -176,20 +234,38 @@ def _phi_change_note(phi_user: int, phi_final: int) -> str:
     return f"Main bar diameter changed from {phi_user} mm to {phi_final} mm ({reason})."
 
 
-def size_bars(Ast_reqd: float, phi_start: int, D: float, s_cap: float) -> Optional[Dict[str, Any]]:
+def _phi_notes(c: Dict[str, Any], a: Dict[str, Any]) -> List[str]:
+    """Report the Auto bar selections (locked sizes are never changed, so they need no note)."""
+    out: List[str] = []
+    for key, name in (("phi_bot", "bottom"), ("phi_top", "top"), ("phi_dist", "distribution")):
+        if key == "phi_top" and not c.get("top_used", True):
+            continue
+        if not c[key] and a.get(key):
+            out.append(f"Auto {name} bars: {a[key]} mm selected "
+                       f"(start {AUTO_PHI_DIST_START if key == 'phi_dist' else AUTO_PHI_START} mm, stepped up only "
+                       f"when the spacing would be < 75 mm; phi <= D/8).")
+    return out
+
+
+def size_bars(Ast_reqd: float, phi_start: int, D: float, s_cap: float, lock: bool = False) -> Optional[Dict[str, Any]]:
     """
     Choose bar size and spacing for a required area (mm^2 per metre).
 
-    Starts from phi_start (stepped down if phi > D/8) and steps UP through the
-    standard sizes (phi <= D/8) until the spacing is >= MIN_BAR_SPACING
-    (constructability guard).  Returns None if no size works.
+    Spacing is rounded DOWN to a multiple of 25 mm (tables.floor_to_25).  Auto (``lock`` False): starts from
+    phi_start (stepped down if phi > D/8) and steps UP through the standard sizes (phi <= D/8) only when the
+    spacing would be < 75 mm.  Locked: the diameter is used exactly as given (never stepped).  Returns None if
+    no size works.
     """
-    phi0 = step_phi_for_depth(phi_start, D)
-    if phi0 is None:
-        return None
-    for phi in [b for b in bars_up_to(D) if b >= phi0]:
+    if lock:
+        cands = [phi_start]
+    else:
+        phi0 = step_phi_for_depth(phi_start, D)
+        if phi0 is None:
+            return None
+        cands = [b for b in bars_up_to(D) if b >= phi0]
+    for phi in cands:
         s_calc = 1000.0 * bar_area(phi) / Ast_reqd if Ast_reqd > 0 else s_cap
-        s = floor_to_5(min(s_calc, s_cap))
+        s = floor_to_25(min(s_calc, s_cap))
         if s >= MIN_BAR_SPACING:
             return _diag_log({
                 "phi": phi,
@@ -198,20 +274,26 @@ def size_bars(Ast_reqd: float, phi_start: int, D: float, s_cap: float) -> Option
                 "Ast_prov": round(1000.0 * bar_area(phi) / s, 1),
             })
     if _DIAG.get() is not None:        # fixed-depth: report the largest permitted bar, flagged as congested
-        phi = bars_up_to(D)[-1]
-        s = max(floor_to_5(min(1000.0 * bar_area(phi) / Ast_reqd if Ast_reqd > 0 else s_cap, s_cap)), 5)
+        phi = cands[-1] if lock else bars_up_to(D)[-1]
+        s = max(floor_to_25(min(1000.0 * bar_area(phi) / Ast_reqd if Ast_reqd > 0 else s_cap, s_cap)), SITE_MIN_REPORT)
         return _diag_log({"phi": phi, "spacing": s, "Ast_reqd": round(Ast_reqd, 1),
                           "Ast_prov": round(1000.0 * bar_area(phi) / s, 1), "congested": True})
     return None
 
 
 def design_flexural_strip(
-    Mu_kNm: float, d: float, D: float, fck: int, fy: int, phi: int, s_cap: Optional[float] = None
+    Mu_kNm: float, d: float, D: float, fck: int, fy: int, phi: int, s_cap: Optional[float] = None,
+    s_fixed: int = 0,
 ) -> Dict[str, Any]:
     """
     Module A3 for a 1000 mm strip: R check, Ast,reqd, Ast,min, spacing.
 
-    status: "OK" | "DEPTH_FAIL" (R > R_lim) | "CONGESTION" (spacing < 75 mm).
+    Site-reserve rule: R <= 0.90 R_lim and Ast,prov >= max(Ast,reqd / 0.90, Ast,min), i.e.
+    U_flex = R/R_lim <= 0.90 and U_steel = Ast,reqd/Ast,prov <= 0.90.  The spacing is rounded DOWN to a
+    multiple of 25 mm (never below 75 mm).  ``s_fixed`` > 0 locks the spacing (audited, never changed).
+
+    status: "OK" | "DEPTH_FAIL" (U_flex > 0.90, or a locked spacing that cannot work) |
+            "CONGESTION" (spacing < 75 mm).
     ``s_cap`` overrides the main-bar spacing cap min(3d, 300).
     """
     b = 1000.0
@@ -220,10 +302,12 @@ def design_flexural_strip(
     Mu = abs(Mu_kNm)
     R = Mu * 1e6 / (b * d * d)
     flags: List[str] = []
-    if R > R_lim + 1e-12:
+    if R > MAX_UTIL * R_lim + 1e-12:
         if _DIAG.get() is None:
-            return {"status": "DEPTH_FAIL", "R": round(R, 3), "R_lim": round(R_lim, 3)}
-        flags.append("R>R_lim")        # fixed-depth: carry on with the singly-reinforced formula, flagged
+            return {"status": "DEPTH_FAIL", "R": round(R, 3), "R_lim": round(R_lim, 3),
+                    "reason": "flexure: R/R_lim > 0.90"}
+        if R > R_lim + 1e-12:
+            flags.append("R>R_lim")    # fixed-depth: carry on with the singly-reinforced formula, flagged
 
     if R > 0.0:
         pt_reqd = (50.0 * fck / fy) * (1.0 - math.sqrt(max(0.0, 1.0 - 4.598 * R / fck)))
@@ -232,17 +316,35 @@ def design_flexural_strip(
     Ast_reqd = pt_reqd / 100.0 * b * d
     Ast_min = min_pt / 100.0 * b * D
     Ast_design = max(Ast_reqd, Ast_min)
+    Ast_target = max(Ast_reqd / MAX_UTIL, Ast_min)       # 10 % site reserve on the flexure-governed steel
 
-    cap = s_cap if s_cap is not None else min(3.0 * d, 300.0)
-    s_calc = b * bar_area(phi) / Ast_design
-    s_prov = floor_to_5(min(s_calc, cap))
-    if s_prov < MIN_BAR_SPACING:
-        if _DIAG.get() is None:
-            return {"status": "CONGESTION", "phi": phi, "spacing": s_prov, "Ast_design": round(Ast_design, 1)}
-        flags.append("spacing<75")     # fixed-depth: keep the (congested) spacing so every check can be reported
-        s_prov = max(s_prov, 5)
+    cap = s_cap if s_cap is not None else min(3.0 * d, float(MAX_SPACING_CAP))
+    A1 = bar_area(phi)
+    locked = bool(s_fixed and s_fixed > 0)
+    if locked:
+        s_prov = int(s_fixed)
+        if s_prov > cap + TOL:
+            if _DIAG.get() is None:
+                return {"status": "DEPTH_FAIL", "reason": f"locked spacing {s_prov} mm > min(3d, 300) = {cap:.0f} mm"}
+            flags.append("s>cap")
+        if _DIAG.get() is None and b * A1 / s_prov < Ast_target - 1e-9:
+            return {"status": "DEPTH_FAIL", "reason": f"locked spacing {s_prov} mm gives Ast,prov < Ast,reqd / 0.90"}
+    else:
+        s_prov = floor_to_25(min(b * A1 / Ast_target, floor_to_25(cap)))
+        if s_prov < MIN_BAR_SPACING:
+            if _DIAG.get() is None:
+                return {"status": "CONGESTION", "phi": phi, "spacing": s_prov, "Ast_design": round(Ast_design, 1)}
+            # fixed-depth: 75 mm at the limit (low margin) while Ast,prov still covers Ast,reqd, else congested
+            s_alt = floor_to_25(min(b * A1 / Ast_design, floor_to_25(cap)))
+            if s_alt >= MIN_BAR_SPACING:
+                s_prov = MIN_BAR_SPACING
+            else:
+                flags.append("spacing<75")
+                s_prov = max(s_prov, SITE_MIN_REPORT)
+    if locked and s_prov < MIN_BAR_SPACING and _DIAG.get() is not None:
+        flags.append("spacing<75")
 
-    Ast_prov = b * bar_area(phi) / s_prov
+    Ast_prov = b * A1 / s_prov
     out = {
         "status": "OK",
         "Mu": round(Mu, 2),
@@ -257,6 +359,10 @@ def design_flexural_strip(
         "phi": phi,
         "spacing": s_prov,
         "d": round(d, 1),
+        "util_flex": round(R / R_lim, 3),
+        "util_steel": round(Ast_reqd / Ast_prov, 3),
+        "s_locked": locked,
+        "s_cap": round(cap, 1),
     }
     if _DIAG.get() is not None:
         out["flags"] = flags
@@ -276,9 +382,12 @@ def deflection_check(
     kt, kt_warn = get_kt(pt_prov, fst)
     ld_max = ld_basic * kt * kc
     ld_prov = lx_eff / d
+    util = ld_prov / ld_max
     return (
         {
-            "ok": ld_prov <= ld_max + TOL,
+            "ok": util <= 1.0 + TOL,                 # code limit (U <= 1.00)
+            "ok_margin": util <= MAX_UTIL + TOL,     # with the 10 % site reserve (U <= 0.90)
+            "util": round(util, 3),
             "ld_basic": ld_basic,
             "kt": kt,
             "kc": kc,
@@ -296,9 +405,13 @@ def shear_check(Vu_kN: float, d: float, D: float, pt_support: float, fck: int) -
     k = slab_shear_k(D)
     tau_c, warn = get_tau_c(pt_support, fck)
     limit = 0.5 * get_tau_c_max(fck)
+    allow = min(k * tau_c, limit)
+    util = tau_v / allow if allow > 0 else 99.0
     return (
         {
-            "ok": tau_v <= k * tau_c + TOL and tau_v <= limit + TOL,
+            "ok": util <= 1.0 + TOL,                 # code limit
+            "ok_margin": util <= MAX_UTIL + TOL,     # with the 10 % site reserve
+            "util": round(util, 3),
             "Vu": round(max(Vu_kN, 0.0), 2),
             "tau_v": round(tau_v, 3),
             "k": k,
@@ -313,29 +426,33 @@ def shear_check(Vu_kN: float, d: float, D: float, pt_support: float, fck: int) -
 def _tighten_for_deflection(ten: Dict[str, Any], lx: float, d: float, ld_basic: float, fy: int,
                             kc: float = 1.0) -> None:
     """
-    Fixed-depth mode only.  If (l/d)prov > (l/d)max, tighten the main-bar spacing of the tension steel
-    ``ten`` in 5 mm steps (down to MIN_BAR_SPACING): a larger Ast,prov lowers fs = 0.58 fy Ast,reqd/Ast,prov,
-    which raises kt.  Stops at the first spacing that passes, otherwise keeps the best (tightest) one.
-    ``ten`` is updated in place (spacing, Ast_prov, pt_prov, tightened_from).
+    If U_defl = (l/d)prov/(l/d)max > 0.90, tighten the main-bar spacing of the tension steel ``ten`` in 25 mm
+    steps (down to MIN_BAR_SPACING): a larger Ast,prov lowers fs = 0.58 fy Ast,reqd/Ast,prov, which raises kt.
+    Stops at the first spacing that reaches U_defl <= 0.90, otherwise keeps the tightest one.  A locked spacing
+    (``s_locked``) is never changed.  ``ten`` is updated in place (spacing, Ast_prov, pt_prov, util_steel,
+    tightened_from).
     """
+    if ten.get("s_locked"):
+        return
     A1 = bar_area(ten["phi"])
 
-    def passes(sp: int) -> bool:
+    def util(sp: int) -> float:
         Ast_prov = 1000.0 * A1 / sp
         res, _ = deflection_check(lx, d, ld_basic, 100.0 * Ast_prov / (1000.0 * d), ten["Ast_reqd"], Ast_prov, fy, kc)
-        return res["ok"]
+        return res["util"]
 
     s0 = s = int(ten["spacing"])
-    if passes(s):
+    if util(s) <= MAX_UTIL + TOL:
         return
-    while s - 5 >= MIN_BAR_SPACING:
-        s -= 5
-        if passes(s):
+    while s - SITE_SPACING_STEP >= MIN_BAR_SPACING:
+        s -= SITE_SPACING_STEP
+        if util(s) <= MAX_UTIL + TOL:
             break
     if s != s0:
         Ast_prov = 1000.0 * A1 / s
         ten.update({"spacing": s, "Ast_prov": round(Ast_prov, 2),
-                    "pt_prov": round(100.0 * Ast_prov / (1000.0 * d), 4), "tightened_from": s0})
+                    "pt_prov": round(100.0 * Ast_prov / (1000.0 * d), 4), "tightened_from": s0,
+                    "util_steel": round(ten["Ast_reqd"] / Ast_prov, 3) if Ast_prov > 0 else 0.0})
 
 
 # ---------------------------------------------------------------------------
@@ -402,16 +519,51 @@ def validate_inputs(inp: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str], Lis
     if exposure not in EXPOSURE_RULES:
         errors.append(f"Unknown exposure {exposure!r}; choose from {list(EXPOSURE_RULES)}.")
     c["exposure"] = exposure
-    for key, allowed, label in (
-        ("fck", SUPPORTED_FCK, "Concrete grade f_ck (MPa)"),
-        ("fy", SUPPORTED_FY, "Steel grade f_y (MPa)"),
-        ("phi", STANDARD_BARS, "Main bar diameter (mm)"),
-        ("phi_dist", STANDARD_BARS, "Distributor bar diameter (mm)"),
+    def _is_auto(key: str) -> bool:
+        raw = inp.get(key)
+        if raw is None or raw == "":
+            return True
+        if isinstance(raw, str) and raw.strip().lower() == "auto":
+            return True
+        try:
+            return float(raw) == 0.0
+        except (TypeError, ValueError):
+            return False
+
+    # fck / fy: "Auto" (missing, 0 or the text "Auto") or an explicit, strictly locked value
+    for key, allowed, label, auto_val in (
+        ("fck", SUPPORTED_FCK, "Concrete grade f_ck (MPa)", 0),
+        ("fy", SUPPORTED_FY, "Steel grade f_y (MPa)", 415),
     ):
+        c[f"{key}_auto"] = _is_auto(key)
+        if c[f"{key}_auto"]:
+            c[key] = auto_val
+            continue
         v = _num(inp, key, errors, label=label, integer=True)
         if v is not None and v not in allowed:
-            errors.append(f"{label} must be one of {list(allowed)}.")
+            errors.append(f"{label} must be Auto or one of {list(allowed)}.")
         c[key] = v
+
+    # Bar diameters: three independent groups, 0 / "Auto" = automatic, explicit = locked
+    for key in ("phi_bot", "phi_top", "phi_dist"):
+        src = key if not _is_auto(key) else None
+        if src is None and key != "phi_dist" and not _is_auto("phi") and inp.get(key) in (None, ""):
+            src = "phi"                      # legacy single main-bar input locks both main layers
+        label = {"phi_bot": "Bottom bar diameter phi_bot (mm)", "phi_top": "Top bar diameter phi_top (mm)",
+                 "phi_dist": "Distribution bar diameter phi_dist (mm)"}[key]
+        if src is None:
+            c[key] = 0
+            continue
+        v = _num(inp, src, errors, label=label, integer=True)
+        if v is not None and v not in STANDARD_BARS:
+            errors.append(f"{label} must be Auto or one of {list(STANDARD_BARS)}.")
+        c[key] = v
+    c["phi"] = c["phi_bot"]                  # legacy alias
+    c["s_fixed"] = _num(inp, "s_fixed", errors, label="Fixed main-bar spacing s_fixed (mm)", required=False,
+                        default=0, lo=0.0, integer=True)
+    if c["s_fixed"] and (not MIN_BAR_SPACING <= c["s_fixed"] <= MAX_SPACING_CAP or c["s_fixed"] % 5 != 0):
+        errors.append(f"Fixed spacing s_fixed must be 0 (Auto) or a multiple of 5 mm between "
+                      f"{MIN_BAR_SPACING} and {MAX_SPACING_CAP} mm.")
 
     # System parameters
     c["n_spans"] = _num(inp, "n_spans", errors, label="Number of spans", required=False,
@@ -514,14 +666,21 @@ def _coef_moment(entry: Dict[str, float], wu_DL: float, wu_LL: float, lx_m: floa
     return (entry["DL"] * wu_DL + entry["LL"] * wu_LL) * lx_m ** 2
 
 
-def _one_way_attempt(c: Dict[str, Any], D: float, phi: int) -> Dict[str, Any]:
-    """Full Module A design at a given (D, phi).  status: OK | DEPTH_FAIL | CONGESTION."""
+def _one_way_attempt(c: Dict[str, Any], D: float, ph: Dict[str, int]) -> Dict[str, Any]:
+    """Full Module A design at a given (D, bar sizes).  status: OK | DEPTH_FAIL | CONGESTION."""
     fck, fy = c["fck_used"], c["fy"]
     boundary = c["boundary_one_way"]
+    viol = _phi_violation(c, ph, D)
+    if viol and _DIAG.get() is None:
+        return {"status": "DEPTH_FAIL", "reason": viol}
+    phi_b, phi_t = ph["bot"], ph["top"]
+    phi = max(phi_b, phi_t) if c.get("top_used", True) else phi_b
     ex = _exposure(c, fck, phi)
     cover = ex["cover"]
-    d = D - cover - phi / 2.0
-    if d <= 0:
+    d_bot = D - cover - phi_b / 2.0
+    d_top = D - cover - phi_t / 2.0
+    d = d_top if boundary == "Cantilever" else d_bot
+    if min(d_bot, d_top) <= 0:
         return {"status": "DEPTH_FAIL"}
 
     lxn = c["lxn"]
@@ -587,40 +746,44 @@ def _one_way_attempt(c: Dict[str, Any], D: float, phi: int) -> Dict[str, Any]:
     Vu = max(Vu, 0.0)
 
     # A3: flexural reinforcement (bottom = sagging, top = hogging)
-    flex_bot = design_flexural_strip(Mu_pos, d, D, fck, fy, phi) if Mu_pos > 0 else None
-    flex_top = design_flexural_strip(Mu_neg, d, D, fck, fy, phi) if Mu_neg > 0 else None
+    s_fx = int(c["s_fixed"] or 0)
+    flex_bot = design_flexural_strip(Mu_pos, d_bot, D, fck, fy, phi_b, s_fixed=s_fx) if Mu_pos > 0 else None
+    flex_top = design_flexural_strip(Mu_neg, d_top, D, fck, fy, phi_t, s_fixed=s_fx) if Mu_neg > 0 else None
     parts = [f for f in (flex_bot, flex_top) if f is not None]
     if any(f["status"] == "DEPTH_FAIL" for f in parts):
-        return {"status": "DEPTH_FAIL"}
+        return {"status": "DEPTH_FAIL", "reason": next(f.get("reason", "") for f in parts if f["status"] == "DEPTH_FAIL")}
     if any(f["status"] == "CONGESTION" for f in parts):
         return {"status": "CONGESTION"}
 
     # A3: distribution steel (Ast,dist = Ast,min, s <= min(5d, 450))
     min_pt = get_flexure_limits(fy, fck)["min_pt"]
     Ast_dist = min_pt / 100.0 * 1000.0 * D
-    dist = size_bars(Ast_dist, c["phi_dist"], D, min(5.0 * d, 450.0))
+    dist = size_bars(Ast_dist, ph["dist"] or AUTO_PHI_DIST_START, D, min(5.0 * d, 450.0), lock=bool(ph["dist"]))
     if dist is None:
         return {"status": "CONGESTION"}
 
     # Check 1: deflection (tension steel at the critical section)
     ten = flex_top if boundary == "Cantilever" else flex_bot
-    if _DIAG.get() is not None:       # fixed-depth: tighten the spacing first if l/d would fail
-        _tighten_for_deflection(ten, lx, d, ld_basic, fy)
+    _tighten_for_deflection(ten, lx, d, ld_basic, fy)       # 25 mm steps to 75 mm before the depth is raised
     defl, kt_warn = deflection_check(
         lx, d, ld_basic, ten["pt_prov"], ten["Ast_reqd"], ten["Ast_prov"], fy
     )
     # Check 2: one-way shear, tau_c from the steel in tension at the support
     support_steel = flex_top if flex_top is not None else flex_bot
-    shear, tau_warn = shear_check(Vu, d, D, support_steel["pt_prov"], fck)
+    d_sh = d_top if flex_top is not None else d_bot
+    shear, tau_warn = shear_check(Vu, d_sh, D, support_steel["pt_prov"], fck)
 
     return {
         "status": "OK",
-        "phi": phi, "cover": cover, "d": d, "lx": lx, "lx_m": lx_m, "span_note": span_note,
+        "phi": phi_b, "phi_bot": phi_b, "phi_top": phi_t, "phi_dist": dist["phi"],
+        "cover": cover, "d": d, "d_bot": d_bot, "d_top": d_top, "lx": lx, "lx_m": lx_m, "span_note": span_note,
         "w_sw": w_sw, "wu_DL": wu_DL, "wu_LL": wu_LL, "wu": wu,
         "moments": moments, "spans": spans, "note": note, "shear_note": shear_note,
         "flex_bot": flex_bot, "flex_top": flex_top, "dist": dist,
         "defl": defl, "shear": shear,
-        "checks": {"deflection (l/d)": defl["ok"], "one-way shear": shear["ok"]},
+        "checks": {"deflection (l/d)": defl["ok_margin"], "one-way shear": shear["ok_margin"]},
+        "util": {"flexure": max(f["util_flex"] for f in parts), "steel": max(f["util_steel"] for f in parts),
+                 "deflection": defl["util"], "shear": shear["util"]},
         "warnings": list(ex["warnings"]) + kt_warn + tau_warn,
     }
 
@@ -628,7 +791,8 @@ def _one_way_attempt(c: Dict[str, Any], D: float, phi: int) -> Dict[str, Any]:
 def design_one_way(c: Dict[str, Any], base_warnings: List[str]) -> Dict[str, Any]:
     """Module A controller: trial depth (A1) + bounded auto-design loop (Section 4)."""
     boundary = c["boundary_one_way"]
-    phi_user = c["phi"]
+    c["top_used"] = boundary != "Simply Supported"
+    phi_user = c["phi_bot"] or c["phi_top"] or AUTO_PHI_START
     cover0 = _exposure(c, c["fck_used"], phi_user)["cover"]
     if boundary == "Cantilever":
         d_trial = c["lxn"] / 8.0
@@ -647,15 +811,11 @@ def design_one_way(c: Dict[str, Any], base_warnings: List[str]) -> Dict[str, Any
 def _build_one_way_result(c: Dict[str, Any], a: Dict[str, Any], D: int, base_warnings: List[str]) -> Dict[str, Any]:
     boundary = c["boundary_one_way"]
     warnings = list(base_warnings) + a["warnings"]
-    if a["phi"] != c["phi"]:
-        warnings.append(_phi_change_note(c["phi"], a["phi"]))
-    if a["dist"]["phi"] != c["phi_dist"]:
-        warnings.append(f"Distributor bar diameter changed from {c['phi_dist']} mm to {a['dist']['phi']} mm "
-                        f"(phi <= D/8 / spacing >= 75 mm).")
+    warnings += _phi_notes(c, a)
 
     anchorage = None
     if boundary == "Cantilever":
-        anchorage = ceil_to_5(get_ld_over_phi(c["fy"], c["fck_used"]) * a["phi"])
+        anchorage = ceil_to_5(get_ld_over_phi(c["fy"], c["fck_used"]) * a["phi_top"])
 
     defl, shear = a["defl"], a["shear"]
     return {
@@ -672,7 +832,8 @@ def _build_one_way_result(c: Dict[str, Any], a: Dict[str, Any], D: int, base_war
         "wu_LL": round(a["wu_LL"], 2),
         "w_sw": round(a["w_sw"], 3),
         "fck_used": c["fck_used"],
-        "phi": a["phi"],
+        "phi": a["phi"], "phi_bot": a["phi_bot"], "phi_top": a["phi_top"], "phi_dist": a["phi_dist"],
+        "utilisation": a["util"],
         "Vu": shear["Vu"],
         "moments": a["moments"],
         "continuous_spans": a["spans"],
@@ -703,48 +864,43 @@ def _build_one_way_result(c: Dict[str, Any], a: Dict[str, Any], D: int, base_war
 # ---------------------------------------------------------------------------
 def run_bounded_loop(c, attempt_fn, D_start, build_fn, base_warnings):
     """
-    Walk D upward in D_STEP increments while D <= MAX_D.  For each D:
-      * step phi down if phi > D/8 (Cl. 26.5.2.2);
-      * try the current bar, then larger standard sizes (phi <= D/8) while the
-        spacing is < MIN_BAR_SPACING; if none works, increase D;
-      * an R > R_lim failure increases D (a larger bar cannot help);
+    Auto-design: walk D upward in D_STEP increments while D <= MAX_D.  For each D:
+      * the Auto bar groups start at 10 mm (8 mm distribution) and step up independently, cheapest first,
+        only when the spacing would be < 75 mm (phi <= D/8); LOCKED diameters never change;
+      * spacing is optimised in 25 mm steps (inside the sizing helpers) so that every utilisation
+        (U_flex, U_steel, U_defl, U_shear, U_punch) is <= MAX_UTIL = 0.90;
+      * a flexural / locked-input failure raises D (a larger bar cannot help);
       * accept the first D whose attempt reports every named check as True.
 
-    ``attempt_fn(c, D, phi)`` returns {"status": "OK" | "DEPTH_FAIL" | "CONGESTION",
-    "phi": int, "checks": {name: bool}, ...}.  The loop cannot run forever: each
-    pass either returns or raises D by D_STEP toward MAX_D.
+    ``attempt_fn(c, D, ph)`` returns {"status": "OK" | "DEPTH_FAIL" | "CONGESTION", "checks": {name: bool}, ...}.
+    The loop cannot run forever: each pass either returns or raises D by D_STEP toward MAX_D.
     """
-    phi_cur = c["phi"]
     D = max(int(D_start), ceil_to_5(c.get("D_min") or 0.0))   # optional user minimum thickness
     last_reasons: List[str] = ["no thickness evaluated"]
     if D > MAX_D:
         last_reasons = [f"the trial depth alone already gives D = {D} mm"]
     while D <= MAX_D:
-        stepped = step_phi_for_depth(phi_cur, D)
-        if stepped is None:
+        combos = _phi_combos(c, D)
+        if not combos:
             last_reasons = ["no standard bar satisfies phi <= D/8"]
             D += D_STEP
             continue
-        phi_cur = stepped
-
         accepted: Optional[Dict[str, Any]] = None
-        hit_depth = False
-        for phi_try in [b for b in bars_up_to(D) if b >= phi_cur]:
-            att = attempt_fn(c, D, phi_try)
+        reason: List[str] = []
+        for ph in combos:
+            att = attempt_fn(c, D, ph)
             if att["status"] == "DEPTH_FAIL":
-                hit_depth = True
+                reason = [att.get("reason") or "flexure (R/R_lim > 0.90)"]
                 break
             if att["status"] == "CONGESTION":
+                reason = ["bar spacing < 75 mm at every permitted bar size"]
                 continue
             accepted = att
             break
         if accepted is None:
-            last_reasons = (["flexure (R > R_lim)"] if hit_depth
-                            else ["bar spacing < 75 mm at every permitted bar size"])
+            last_reasons = reason or ["no bar combination fits"]
             D += D_STEP
             continue
-
-        phi_cur = accepted["phi"]
         failed = [name for name, ok in accepted["checks"].items() if not ok]
         if not failed:
             return build_fn(c, accepted, D, base_warnings)
@@ -754,8 +910,9 @@ def run_bounded_loop(c, attempt_fn, D_start, build_fn, base_warnings):
     return {
         "status": STATUS_FAIL,
         "message": (
-            f"Required slab thickness exceeds MAX_D = {MAX_D} mm (last failing check: "
-            f"{', '.join(last_reasons)}). Review span, load, or consider a beam-supported / ribbed system."
+            f"No slab thickness up to MAX_D = {MAX_D} mm keeps every Demand/Capacity ratio <= {MAX_UTIL:.2f} "
+            f"(last failing check: {', '.join(last_reasons)}). Review the span, load, locked inputs "
+            f"(grade, bar sizes, spacing) or consider a beam-supported / ribbed system."
         ),
         "warnings": _dedupe(base_warnings),
     }
@@ -771,50 +928,85 @@ def _run_mode(c, attempt_fn, D_start, build_fn, base_warnings):
     return run_bounded_loop(c, attempt_fn, D_start, build_fn, base_warnings)
 
 
-def _phi_candidates(phi_user: int, D: float) -> List[int]:
-    """Bar sizes to try at a fixed D: the user's bar first, then larger sizes, then smaller ones (phi <= D/8)."""
-    allowed = bars_up_to(D)
-    if phi_user in allowed:
-        return [phi_user] + [b for b in allowed if b > phi_user] + [b for b in reversed(allowed) if b < phi_user]
-    return list(reversed(allowed))
+def _level(util: float) -> str:
+    """Site-reserve classification of a Demand/Capacity ratio."""
+    if util <= MAX_UTIL + TOL:
+        return "pass"
+    if util <= 1.0 + TOL:
+        return "low_margin"
+    return "fail"
 
 
-def _fixed_checks(c: Dict[str, Any], a: Dict[str, Any], D: int, phi: int) -> List[Dict[str, Any]]:
-    """Every limit-state check at D_fixed (no early exit).  Each: name, kind, ok, actual, allowable, relation, unit."""
+def _fixed_checks(c: Dict[str, Any], a: Dict[str, Any], D: int) -> List[Dict[str, Any]]:
+    """
+    Every limit-state check at D_fixed (no early exit).  Each entry: name, kind, ok (False only for a FAIL),
+    level ("pass" | "low_margin" | "fail"), util (Demand/Capacity, None for a yes/no check), actual,
+    allowable, relation, unit, note.  0.90 < U <= 1.00 is "low_margin"; U > 1.00 is "fail".
+    """
     out: List[Dict[str, Any]] = []
 
-    def add(name: str, kind: str, ok: bool, actual: float, allowable: float, relation: str, unit: str,
-            note: str = "") -> None:
-        out.append({"name": name, "kind": kind, "ok": bool(ok), "actual": round(float(actual), 3),
-                    "allowable": round(float(allowable), 3), "relation": relation, "unit": unit, "note": note})
+    def add(name: str, kind: str, *, util: Optional[float] = None, ok: Optional[bool] = None,
+            actual: float = 0.0, allowable: float = 0.0, relation: str = "<=", unit: str = "",
+            note: str = "", level: Optional[str] = None) -> None:
+        if level is None:
+            level = _level(util) if util is not None else ("pass" if ok else "fail")
+        out.append({"name": name, "kind": kind, "ok": level != "fail", "level": level,
+                    "util": round(float(util), 3) if util is not None else None,
+                    "actual": round(float(actual), 3), "allowable": round(float(allowable), 3),
+                    "relation": relation, "unit": unit, "note": note})
 
     log = a["_log"]
-    min_D = a["cover"] + phi / 2.0 + 50.0
-    add("Constructability: D >= cover + phi/2 + 50 mm", "constructability", D >= min_D - TOL, D, min_D, ">=", "mm")
-    add("Bar size: phi <= D/8 (IS 456 Cl. 26.5.2.2)", "bar_size", phi <= D / 8.0 + TOL, phi, D / 8.0, "<=", "mm")
+    phis = [a["phi_bot"], a["phi_dist"]] + ([a["phi_top"]] if c.get("top_used", True) else [])
+    phi_big = max(phis)
+    min_D = a["cover"] + max(phis) / 2.0 + 50.0
+    add("Constructability: D >= cover + phi/2 + 50 mm", "constructability", ok=D >= min_D - TOL,
+        actual=D, allowable=min_D, relation=">=", unit="mm")
+    add("Bar size: phi <= D/8 (IS 456 Cl. 26.5.2.2)", "bar_size", ok=phi_big <= D / 8.0 + TOL,
+        actual=phi_big, allowable=D / 8.0, unit="mm",
+        note="" if phi_big <= D / 8.0 + TOL else "a locked bar diameter exceeds D/8 (never changed automatically)")
     spaced = [e for e in log if "spacing" in e]
     min_s = min((e["spacing"] for e in spaced), default=float(MIN_BAR_SPACING))
-    add("Bar spacing >= 75 mm in every layer", "spacing", min_s >= MIN_BAR_SPACING, min_s, MIN_BAR_SPACING, ">=", "mm")
-    flex = [e for e in log if "R_lim" in e]
+    add("Bar spacing >= 75 mm in every layer", "spacing", ok=min_s >= MIN_BAR_SPACING,
+        actual=min_s, allowable=MIN_BAR_SPACING, relation=">=", unit="mm")
+    locked_sp = [e for e in log if e.get("s_locked")]
+    if locked_sp:
+        worst = max(locked_sp, key=lambda e: e["spacing"] - e["s_cap"])
+        add("Locked spacing: s_fixed <= min(3d, 300 mm)", "spacing_cap", ok=worst["spacing"] <= worst["s_cap"] + TOL,
+            actual=worst["spacing"], allowable=worst["s_cap"], unit="mm")
+    flex = [e for e in log if "util_flex" in e]
     if flex:
-        worst = max(flex, key=lambda e: e["R"] / e["R_lim"])
-        add("Flexure: R <= R_lim (worst section)", "flexure", "R>R_lim" not in worst.get("flags", []),
-            worst["R"], worst["R_lim"], "<=", "MPa",
-            "" if "R>R_lim" not in worst.get("flags", []) else "section over-reinforced (R > R_lim); steel shown is indicative")
+        w = max(flex, key=lambda e: e["util_flex"])
+        add("Flexure: U = R / R_lim (worst section)", "flexure", util=w["util_flex"], actual=w["R"],
+            allowable=w["R_lim"], unit="MPa",
+            note="section over-reinforced (R > R_lim); steel shown is indicative" if w["util_flex"] > 1.0 else "")
+        w = max(flex, key=lambda e: e["util_steel"])
+        add("Steel: U = Ast,reqd / Ast,prov (worst strip)", "steel", util=w["util_steel"], actual=w["Ast_reqd"],
+            allowable=w["Ast_prov"], unit="mm2/m")
     dfl = a["defl"]
-    add("Deflection: (l/d)prov <= (l/d)max", "deflection", dfl["ok"], dfl["ld_prov"], dfl["ld_max"], "<=", "-")
+    add("Deflection: U = (l/d)prov / (l/d)max", "deflection", util=dfl["util"], actual=dfl["ld_prov"],
+        allowable=dfl["ld_max"], unit="-")
     if "shear" in a:
         sh = a["shear"]
-        add("One-way shear: tau_v <= k tau_c and <= 0.5 tau_c,max", "shear", sh["ok"], sh["tau_v"],
-            min(sh["k_tau_c"], sh["tau_max_limit"]), "<=", "MPa")
+        add("One-way shear: U = tau_v / min(k tau_c, 0.5 tau_c,max)", "shear", util=sh["util"], actual=sh["tau_v"],
+            allowable=min(sh["k_tau_c"], sh["tau_max_limit"]), unit="MPa")
     else:                                                    # Module C
-        add("Minimum thickness (IS 456 Cl. 31.2.1)", "thickness", D + TOL >= a["D_req"], D, a["D_req"], ">=", "mm")
-        for key, label in (("pc_col", "Punching shear at the column: tau_v2 <= 1.5 tau_c2"),
-                           ("pc_drop", "Punching shear at the drop-panel edge: tau_v2 <= 1.5 tau_c2")):
+        add("Minimum thickness (IS 456 Cl. 31.2.1)", "thickness", ok=D + TOL >= a["D_req"], actual=D,
+            allowable=a["D_req"], relation=">=", unit="mm")
+        for key, label in (("pc_col", "Punching shear at the column"), ("pc_drop", "Punching shear at the drop-panel edge")):
             pc = a.get(key)
-            if pc:
-                add(label, "punching", pc["status"] != "FAIL", pc["tau_v2"], 1.5 * pc["tau_c2"], "<=", "MPa",
-                    "shear reinforcement required (tau_c2 < tau_v2 <= 1.5 tau_c2)" if pc["status"] == "REINF" else "")
+            if not pc:
+                continue
+            u = pc["util"]
+            if u <= MAX_UTIL + TOL:
+                lvl, note = "pass", ""
+            elif u <= PUNCH_STIRRUP_UTIL + TOL:
+                lvl, note = "pass", "closed stirrups required (0.90 < tau_v2/tau_c2 <= 1.35)"
+            elif u <= 1.5 + TOL:
+                lvl, note = "low_margin", "closed stirrups required; within the 1.5 tau_c2 code limit but without the 10 % reserve"
+            else:
+                lvl, note = "fail", "tau_v2 > 1.5 tau_c2 (Cl. 31.6.3)"
+            add(f"{label}: U = tau_v2 / tau_c2", "punching", util=u, level=lvl, actual=pc["tau_v2"],
+                allowable=pc["tau_c2"], unit="MPa", note=note)
     return out
 
 
@@ -834,13 +1026,15 @@ def _check_overshoot(chk: Dict[str, Any]) -> float:
     """How far a failed check is beyond its limit (>= 1.0 means failed), used to rank candidate bar sizes."""
     if chk["ok"]:
         return 0.0
+    if chk.get("util") is not None:
+        return float(chk["util"])
     a, b = chk["actual"], chk["allowable"]
     return (a / b if chk["relation"] == "<=" else b / a) if a > 0 and b > 0 else 99.0
 
 
-def _fixed_suggestions(c: Dict[str, Any], failed: List[Dict[str, Any]], D: int, phi: int,
+def _fixed_suggestions(c: Dict[str, Any], failed: List[Dict[str, Any]], D: int, ph: Dict[str, int],
                        D_auto: Optional[int]) -> List[str]:
-    """Actionable recommendations for the failed checks (rules from the project owner)."""
+    """Actionable recommendations for the failed checks."""
     kinds = {f["kind"] for f in failed}
     fck, fy = c["fck_used"], c["fy"]
     grade = f"M{fck + 5} / M{fck + 10}" if fck <= 35 else "a higher grade"
@@ -848,6 +1042,9 @@ def _fixed_suggestions(c: Dict[str, Any], failed: List[Dict[str, Any]], D: int, 
     if "flexure" in kinds:
         out.append(f"Flexure (R > R_lim): increase the concrete grade (for example from M{fck} to {grade}) "
                    f"or increase the slab depth D above {D} mm.")
+    if "steel" in kinds:
+        out.append("Steel utilisation (Ast,reqd > Ast,prov): use a larger bar diameter or a closer spacing "
+                   f"(minimum 75 mm), unlock s_fixed, or increase the slab depth D above {D} mm.")
     if "deflection" in kinds:
         tips = [f"increase the concrete grade (M{fck} to {grade})"]
         if fy > 415:
@@ -864,14 +1061,19 @@ def _fixed_suggestions(c: Dict[str, Any], failed: List[Dict[str, Any]], D: int, 
     if "thickness" in kinds:
         out.append(f"Minimum thickness (Cl. 31.2.1): increase D, or add / enlarge drop panels; D = {D} mm is below the "
                    "thickness required for deflection control.")
-    if "spacing" in kinds or "bar_size" in kinds:
-        bigger = [b for b in bars_up_to(D) if b > phi]
+    if "spacing" in kinds:
+        bigger = [b for b in bars_up_to(D) if b > ph["bot"]]
         if bigger:
             out.append(f"Bar congestion (spacing < 75 mm): switch to a larger bar diameter (up to {bigger[-1]} mm, "
-                       f"phi <= D/8 = {D / 8.0:.1f} mm), or increase the concrete grade / slab depth.")
+                       f"phi <= D/8 = {D / 8.0:.1f} mm) unless it is locked, or increase the concrete grade / slab depth.")
         else:
             out.append(f"Bar congestion (spacing < 75 mm): the bar size is already the largest allowed (phi <= D/8 = "
                        f"{D / 8.0:.1f} mm); increase the concrete grade or the slab depth D.")
+    if "bar_size" in kinds:
+        out.append(f"Bar size (Cl. 26.5.2.2): a locked bar diameter exceeds D/8 = {D / 8.0:.1f} mm; choose a smaller "
+                   "diameter (or Auto) or increase D.")
+    if "spacing_cap" in kinds:
+        out.append("Locked spacing exceeds min(3d, 300 mm) (Cl. 26.3.3): reduce s_fixed or set it to Auto.")
     if "constructability" in kinds:
         out.append(f"Constructability: D = {D} mm is too thin for the cover and bars (needs D >= cover + phi/2 + 50 mm); "
                    "increase D or choose a smaller bar.")
@@ -881,35 +1083,38 @@ def _fixed_suggestions(c: Dict[str, Any], failed: List[Dict[str, Any]], D: int, 
     return out
 
 
-def run_fixed_depth(c, attempt_fn, D_start, build_fn, base_warnings):
+def _fixed_core(c, attempt_fn, D_start, build_fn, base_warnings):
     """
-    Fixed-Depth (site-restricted) design and audit at D = ``D_fixed``.
+    Fixed-Depth (site-restricted) design and audit at D = ``D_fixed`` for the grade in ``c["fck_used"]``.
 
-    * Every allowed bar size is tried (the user's first, then larger, then smaller; phi <= D/8).  At each
-      size the sizing helpers run in diagnostic mode (no early exit) and, if l/d would fail, the main-bar
-      spacing is tightened in 5 mm steps down to 75 mm to raise Ast,prov and kt.
-    * Every limit-state check is evaluated; the candidate with the fewest / mildest failures is reported.
-    * status is PASS when every check passes, otherwise FAIL - in both cases the complete design
-      (schedule, audit values) is returned, with ``fixed_depth`` holding the check table and suggestions.
+    * Every allowed bar-size combination is tried (locked groups fixed; Auto groups from 10 mm upwards).  The
+      sizing helpers run in diagnostic mode (no early exit): the spacing is optimised in 25 mm steps (>= 75 mm)
+      and tightened for l/d until every U <= 0.90 where possible.
+    * Each check is classed PASS (U <= 0.90), LOW MARGIN (0.90 < U <= 1.00) or FAIL (U > 1.00).
+    * status stays "PASS" when nothing fails; ``verdict`` is "PASS" or "PASS (Low Margin — <10% Site Reserve)".
+      status is "FAIL" otherwise, with the complete design, the check table and suggestions.
     """
     D = int(round(c["D_fixed"]))
     warnings = list(base_warnings)
     if c.get("D_min"):
         warnings.append("Minimum overall depth (D_min) is ignored because a fixed depth was requested.")
 
-    cands = _phi_candidates(c["phi"], D)
+    cands = _phi_combos(c, D)
+    if not cands:          # D < 64 mm: no bar satisfies phi <= D/8; keep the locked / smallest sizes for the audit
+        cands = [{"bot": c["phi_bot"] or 8, "top": c["phi_top"] or c["phi_bot"] or 8, "dist": int(c["phi_dist"])}]
     evaluated: List[Dict[str, Any]] = []
-    for phi in cands:
+    for ph in cands:
         log: List[Dict[str, Any]] = []
         token = _DIAG.set(log)
         try:
-            att = attempt_fn(c, D, phi)
+            att = attempt_fn(c, D, ph)
         finally:
             _DIAG.reset(token)
         if att.get("status") != "OK" or "defl" not in att:
             continue
         att["_log"] = log
-        att["_checks"] = _fixed_checks(c, att, D, phi)
+        att["_checks"] = _fixed_checks(c, att, D)
+        att["_ph"] = ph
         for e in log:                                       # internal markers; the checks above already used them
             e.pop("flags", None)
         evaluated.append(att)
@@ -922,11 +1127,13 @@ def run_fixed_depth(c, attempt_fn, D_start, build_fn, base_warnings):
     def rank(item):
         idx, att = item
         failed = [k for k in att["_checks"] if not k["ok"]]
-        return (len(failed), max([_check_overshoot(k) for k in failed], default=0.0), idx)
+        lows = [k for k in att["_checks"] if k["level"] == "low_margin"]
+        return (len(failed), max([_check_overshoot(k) for k in failed], default=0.0), len(lows), idx)
 
     best = min(enumerate(evaluated), key=rank)[1]
     checks = best["_checks"]
     failed = [k for k in checks if not k["ok"]]
+    lows = [k for k in checks if k["level"] == "low_margin"]
     res = _drop_key(build_fn(c, best, D, warnings), "flags")   # internal markers stay out of the result
     if res["status"] != STATUS_PASS:                       # e.g. DDM load-ratio rule routes to EFM
         res["mode"] = "fixed"
@@ -944,8 +1151,9 @@ def run_fixed_depth(c, attempt_fn, D_start, build_fn, base_warnings):
         if "tightened_from" in e:
             notes.append(f"Main-bar spacing tightened from {e['tightened_from']} mm to {e['spacing']} mm c/c "
                          f"(phi {e['phi']} mm) to raise Ast,prov and kt for the l/d check.")
-    if len(cands) > 1 and best["phi"] != c["phi"]:
-        notes.append(f"Bar diameter {best['phi']} mm gives the best audit at D = {D} mm (requested {c['phi']} mm).")
+    if lows:
+        notes.append("LOW MARGIN: " + "; ".join(f"{k['name']} (U = {k['util']:.2f})" for k in lows)
+                     + " - the 10 % site reserve is not available at this fixed depth.")
     res["warnings"] = _dedupe(notes)
 
     D_auto = None
@@ -955,16 +1163,46 @@ def run_fixed_depth(c, attempt_fn, D_start, build_fn, base_warnings):
         if ref.get("status") == STATUS_PASS:
             D_auto = ref["D"]
     res["mode"] = "fixed"
+    res["verdict"] = VERDICT_LOW_MARGIN if (lows and not failed) else VERDICT_PASS
     res["fixed_depth"] = {
-        "D_fixed": D, "phi_tried": cands, "phi_selected": best["phi"], "checks": checks,
-        "failed": [k["name"] for k in failed], "all_passed": not failed,
+        "D_fixed": D, "phi_tried": sorted({p["bot"] for p in cands}), "phi_selected": best["phi_bot"],
+        "phi_sets": cands, "checks": checks,
+        "failed": [k["name"] for k in failed], "low_margin": [k["name"] for k in lows],
+        "all_passed": not failed,
         "auto_design_depth_mm": D_auto,
-        "suggestions": _fixed_suggestions(c, failed, D, best["phi"], D_auto) if failed else [],
+        "suggestions": _fixed_suggestions(c, failed, D, best["_ph"], D_auto) if failed else [],
     }
     if failed:
         res["status"] = STATUS_FAIL
+        res["verdict"] = "FAIL"
         res["message"] = (f"Fixed depth D = {D} mm does not satisfy: "
                           + "; ".join(k["name"] for k in failed) + ". See the audit table and suggestions.")
+    return res
+
+
+def run_fixed_depth(c, attempt_fn, D_start, build_fn, base_warnings):
+    """
+    Fixed-depth design.  A locked grade is used as given.  With the concrete grade on Auto the grade starts
+    at the IS 456 Table 5 minimum for the exposure and steps M20 -> M25 -> M30 -> M35 -> M40 ONLY while
+    flexure (R/R_lim), shear or punching still exceed U = 0.90.
+    """
+    if not c.get("fck_auto"):
+        return _fixed_core(c, attempt_fn, D_start, build_fn, base_warnings)
+    grades = [g for g in SUPPORTED_FCK if g >= c["fck_min"]]
+    res: Dict[str, Any] = {}
+    for g in grades:
+        cg = {**c, "fck_used": g, "ddm_conditions": list(c.get("ddm_conditions", []))}
+        res = _fixed_core(cg, attempt_fn, D_start, build_fn, base_warnings)
+        fd = res.get("fixed_depth")
+        if not fd or not fd.get("checks"):
+            return res
+        sens = [k for k in fd["checks"] if k["kind"] in ("flexure", "shear", "punching") and k["level"] != "pass"]
+        if not sens:
+            break
+    if res.get("fck_used") and res["fck_used"] != c["fck_min"]:
+        res["warnings"] = _dedupe(list(res.get("warnings", [])) + [
+            f"Auto concrete grade stepped from M{c['fck_min']} (IS 456 Table 5 minimum) to M{res['fck_used']} "
+            "only to bring flexure / shear / punching within the 0.90 utilisation limit."])
     return res
 
 
@@ -986,7 +1224,7 @@ def two_way_ld_basic(cfg: Optional[Dict[str, Any]]) -> float:
 
 
 def _torsion_schedule(
-    cfg: Dict[str, Any], lx: float, dx: float, D: float, phi: int, Ast_x_prov: float
+    cfg: Dict[str, Any], lx: float, dx: float, D: float, phi: int, Ast_x_prov: float, lock: bool = False
 ) -> Optional[Dict[str, Any]]:
     """Explicit 4-layer corner torsion mesh (rulebook B3, IS 456 Cl. D-1.8)."""
     mesh = ceil_to_5(0.2 * lx)
@@ -1005,7 +1243,7 @@ def _torsion_schedule(
         if counts[key] == 0:
             continue
         Ast_t = factor * Ast_x_prov
-        sized = size_bars(Ast_t, phi, D, min(3.0 * dx, 300.0))
+        sized = size_bars(Ast_t, phi, D, min(3.0 * dx, 300.0), lock=lock)
         if sized is None:
             return None
         n_bars = math.ceil(0.2 * lx / sized["spacing"] - 1e-9) + 1
@@ -1026,36 +1264,43 @@ def _torsion_schedule(
 
 def _discontinuous_edge_steel(
     cfg: Dict[str, Any], xb: Dict[str, Any], yb: Dict[str, Any], phi: int, D: float,
-    dx: float, dy: float, lx: float, ly: float,
+    dx: float, dy: float, lx: float, ly: float, lock: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Top steel at discontinuous edges: 0.5 Ast,midspan extending 0.1 l into the span (rulebook B3)."""
     out: Dict[str, Any] = {"short_span_bars_at_long_edges": None, "long_span_bars_at_short_edges": None}
     n_long = sum(1 for e in (cfg["l1"], cfg["l2"]) if e == "D")
     n_short = sum(1 for e in (cfg["s1"], cfg["s2"]) if e == "D")
     if n_long:
-        s = size_bars(0.5 * xb["Ast_prov"], phi, D, min(3.0 * dx, 300.0))
+        s = size_bars(0.5 * xb["Ast_prov"], phi, D, min(3.0 * dx, 300.0), lock=lock)
         if s is None:
             return None
         out["short_span_bars_at_long_edges"] = {**s, "edges": n_long, "extent_mm": ceil_to_5(0.1 * lx)}
     if n_short:
-        s = size_bars(0.5 * yb["Ast_prov"], phi, D, min(3.0 * dy, 300.0))
+        s = size_bars(0.5 * yb["Ast_prov"], phi, D, min(3.0 * dy, 300.0), lock=lock)
         if s is None:
             return None
         out["long_span_bars_at_short_edges"] = {**s, "edges": n_short, "extent_mm": ceil_to_5(0.1 * ly)}
     return out
 
 
-def _two_way_attempt(c: Dict[str, Any], D: float, phi: int) -> Dict[str, Any]:
-    """Full Module B design at a given (D, phi)."""
+def _two_way_attempt(c: Dict[str, Any], D: float, ph: Dict[str, int]) -> Dict[str, Any]:
+    """Full Module B design at a given (D, bar sizes): bottom bars phi_bot, top bars phi_top."""
     fck, fy = c["fck_used"], c["fy"]
     cfg = c["panel_cfg"]
     restrained = c["use_table26"]
-    ex = _exposure(c, fck, phi)
+    viol = _phi_violation(c, ph, D)
+    if viol and _DIAG.get() is None:
+        return {"status": "DEPTH_FAIL", "reason": viol}
+    phi, phi_t = ph["bot"], ph["top"]
+    ex = _exposure(c, fck, max(phi, phi_t))
     cover = ex["cover"]
     dx = D - cover - phi / 2.0
     dy = dx - phi                     # long-span bars sit above the short-span bars
-    if dy <= 0:
+    dx_t = D - cover - phi_t / 2.0    # top (hogging) layers
+    dy_t = dx_t - phi_t
+    if min(dy, dy_t) <= 0:
         return {"status": "DEPTH_FAIL"}
+    s_fx = int(c["s_fixed"] or 0)
 
     lxn, lyn, bs = c["lxn"], c["lyn"], c["bs"]
     lx = min(lxn + dx, lxn + bs)
@@ -1082,25 +1327,26 @@ def _two_way_attempt(c: Dict[str, Any], D: float, phi: int) -> Dict[str, Any]:
 
     # B3: middle-strip steel (bottom both ways; top at continuous edges)
     flex: Dict[str, Dict[str, Any]] = {
-        "x_bot": design_flexural_strip(Mux_pos, dx, D, fck, fy, phi),
-        "y_bot": design_flexural_strip(Muy_pos, dy, D, fck, fy, phi),
+        "x_bot": design_flexural_strip(Mux_pos, dx, D, fck, fy, phi, s_fixed=s_fx),
+        "y_bot": design_flexural_strip(Muy_pos, dy, D, fck, fy, phi, s_fixed=s_fx),
     }
     if Mux_neg > 0:
-        flex["x_top"] = design_flexural_strip(Mux_neg, dx, D, fck, fy, phi)
+        flex["x_top"] = design_flexural_strip(Mux_neg, dx_t, D, fck, fy, phi_t, s_fixed=s_fx)
     if Muy_neg > 0:
-        flex["y_top"] = design_flexural_strip(Muy_neg, dy, D, fck, fy, phi)
+        flex["y_top"] = design_flexural_strip(Muy_neg, dy_t, D, fck, fy, phi_t, s_fixed=s_fx)
     if any(f["status"] == "DEPTH_FAIL" for f in flex.values()):
-        return {"status": "DEPTH_FAIL"}
+        return {"status": "DEPTH_FAIL",
+                "reason": next(f.get("reason", "") for f in flex.values() if f["status"] == "DEPTH_FAIL")}
     if any(f["status"] == "CONGESTION" for f in flex.values()):
         return {"status": "CONGESTION"}
     xb, yb = flex["x_bot"], flex["y_bot"]
-    if _DIAG.get() is not None:       # fixed-depth: tighten the spacing first if l/d would fail
-        _tighten_for_deflection(xb, lx, dx, two_way_ld_basic(cfg if restrained else None), fy)
+    _tighten_for_deflection(xb, lx, dx, two_way_ld_basic(cfg if restrained else None), fy)
 
-    # B3: edge strips carry Ast,min only
+    # B3: edge strips carry Ast,min only (distribution-bar group)
     Ast_min = get_flexure_limits(fy, fck)["min_pt"] / 100.0 * 1000.0 * D
-    edge_x = size_bars(Ast_min, c["phi_dist"], D, min(3.0 * dx, 300.0))
-    edge_y = size_bars(Ast_min, c["phi_dist"], D, min(3.0 * dy, 300.0))
+    dlock, dstart = bool(ph["dist"]), ph["dist"] or AUTO_PHI_DIST_START
+    edge_x = size_bars(Ast_min, dstart, D, min(3.0 * dx, 300.0), lock=dlock)
+    edge_y = size_bars(Ast_min, dstart, D, min(3.0 * dy, 300.0), lock=dlock)
     if edge_x is None or edge_y is None:
         return {"status": "CONGESTION"}
     edge_strips = {
@@ -1111,8 +1357,8 @@ def _two_way_attempt(c: Dict[str, Any], D: float, phi: int) -> Dict[str, Any]:
     disc_top = None
     torsion = None
     if restrained:
-        disc_top = _discontinuous_edge_steel(cfg, xb, yb, phi, D, dx, dy, lx, ly)
-        torsion = _torsion_schedule(cfg, lx, dx, D, phi, xb["Ast_prov"])
+        disc_top = _discontinuous_edge_steel(cfg, xb, yb, phi_t, D, dx_t, dy_t, lx, ly, lock=bool(c["phi_top"]))
+        torsion = _torsion_schedule(cfg, lx, dx, D, phi, xb["Ast_prov"], lock=bool(c["phi_bot"]))
         if disc_top is None or torsion is None:
             return {"status": "CONGESTION"}
 
@@ -1125,24 +1371,29 @@ def _two_way_attempt(c: Dict[str, Any], D: float, phi: int) -> Dict[str, Any]:
     Vu = max(wu * (0.5 * lxn / 1000.0 - d_av / 1000.0), 0.0)
     support_steel = flex.get("x_top", xb)
     shear, tau_warn = shear_check(Vu, d_av, D, support_steel["pt_prov"], fck)
+    main = [f for f in flex.values()]
 
     return {
-        "status": "OK", "phi": phi, "cover": cover, "dx": dx, "dy": dy,
+        "status": "OK", "phi": phi, "phi_bot": phi, "phi_top": phi_t, "phi_dist": edge_x["phi"],
+        "cover": cover, "dx": dx, "dy": dy,
         "lx": lx, "ly": ly, "lx_m": lx_m, "r": r, "w_sw": w_sw, "wu": wu, "note": note,
         "alphas": {"alpha_x_pos": ax_pos, "alpha_x_neg": ax_neg, "alpha_y_pos": ay_pos, "alpha_y_neg": ay_neg},
         "moments": {"Mux_pos": round(Mux_pos, 2), "Mux_neg": round(Mux_neg, 2),
                     "Muy_pos": round(Muy_pos, 2), "Muy_neg": round(Muy_neg, 2)},
         "flex": flex, "edge_strips": edge_strips, "disc_top": disc_top, "torsion": torsion,
         "defl": defl, "shear": shear,
-        "checks": {"deflection (l/d)": defl["ok"], "one-way shear": shear["ok"]},
+        "checks": {"deflection (l/d)": defl["ok_margin"], "one-way shear": shear["ok_margin"]},
+        "util": {"flexure": max(f["util_flex"] for f in main), "steel": max(f["util_steel"] for f in main),
+                 "deflection": defl["util"], "shear": shear["util"]},
         "warnings": warns + kt_warn + tau_warn,
     }
 
 
 def design_two_way(c: Dict[str, Any], base_warnings: List[str]) -> Dict[str, Any]:
     """Module B controller: trial depth (B1) + bounded auto-design loop."""
-    phi = c["phi"]
-    cover0 = _exposure(c, c["fck_used"], phi)["cover"]
+    phi = c["phi_bot"] or AUTO_PHI_START
+    c["top_used"] = True
+    cover0 = _exposure(c, c["fck_used"], max(phi, c["phi_top"] or 0))["cover"]
     cfg = c["panel_cfg"] if c["use_table26"] else None
     d_min_pre = ceil_to_5(cover0 + phi / 2.0 + 50.0)   # pre-flight: D_initial >= Cmin + phi/2 + 50
 
@@ -1162,8 +1413,7 @@ def design_two_way(c: Dict[str, Any], base_warnings: List[str]) -> Dict[str, Any
 
 def _build_two_way_result(c: Dict[str, Any], a: Dict[str, Any], D: int, base_warnings: List[str]) -> Dict[str, Any]:
     warnings = list(base_warnings) + a["warnings"]
-    if a["phi"] != c["phi"]:
-        warnings.append(_phi_change_note(c["phi"], a["phi"]))
+    warnings += _phi_notes(c, a)
     flex, defl, shear = a["flex"], a["defl"], a["shear"]
     return {
         "status": STATUS_PASS,
@@ -1178,7 +1428,8 @@ def _build_two_way_result(c: Dict[str, Any], a: Dict[str, Any], D: int, base_war
         "wu": round(a["wu"], 2),
         "w_sw": round(a["w_sw"], 3),
         "fck_used": c["fck_used"],
-        "phi": a["phi"],
+        "phi": a["phi"], "phi_bot": a["phi_bot"], "phi_top": a["phi_top"], "phi_dist": a["phi_dist"],
+        "utilisation": a["util"],
         "Vu": shear["Vu"],
         "alphas": a["alphas"],
         "moments": a["moments"],
@@ -1240,7 +1491,9 @@ def punching_check(
     Jc = d b^3/6 + b d^3/6 + d b_perp b^2/2,  c = b/2.  M1 acts along c1 (x), M2 along c2 (y);
     the governing direction is reported.
     tau_c2 = ks 0.25 sqrt(fck),  ks = min(0.5 + beta_c, 1.0),  beta_c = min(c1,c2)/max(c1,c2).
-    PASS if tau_v2 <= tau_c2;  REINF if <= 1.5 tau_c2 (Asv = (tau_v2 - 0.5 tau_c2) bo d / 0.87 fy);  else FAIL.
+    Site-reserve rule: U_punch = tau_v2 / tau_c2.
+    PASS (no stirrups) if U <= 0.90;  REINF if U <= 1.5 (Asv = (tau_v2 - 0.5 tau_c2) bo d / 0.87 fy), where
+    U <= 1.35 (= 0.90 x 1.5) keeps the 10 % reserve and 1.35 < U <= 1.5 is flagged ``low_margin``;  else FAIL.
     """
     b1, b2 = c1 + d, c2 + d
     bo = 2.0 * (b1 + b2)
@@ -1262,12 +1515,14 @@ def punching_check(
     ks = min(0.5 + beta_c, 1.0)
     tau_c2 = ks * 0.25 * math.sqrt(fck)
 
-    if tau_v2 <= tau_c2 + TOL:
+    util = tau_v2 / tau_c2
+    if util <= MAX_UTIL + TOL:
         status = "PASS"
-    elif tau_v2 <= 1.5 * tau_c2 + TOL:
+    elif util <= 1.5 + TOL:
         status = "REINF"
     else:
         status = "FAIL"
+    low_margin = status == "REINF" and util > PUNCH_STIRRUP_UTIL + TOL
     Asv = (tau_v2 - 0.5 * tau_c2) * bo * d / (0.87 * fy) if status == "REINF" else None
     return {
         "status": status, "d": round(d, 1), "bo": round(bo, 1),
@@ -1277,14 +1532,14 @@ def punching_check(
         "M_unbalanced_x": round(M1_kNm, 2), "M_unbalanced_y": round(M2_kNm, 2),
         "beta_c": round(beta_c, 3), "ks": round(ks, 3),
         "tau_v2": round(tau_v2, 3), "tau_c2": round(tau_c2, 3),
-        "ratio": round(tau_v2 / tau_c2, 3),
+        "ratio": round(util, 3), "util": round(util, 3), "low_margin": low_margin,
         "Asv_mm2": round(Asv, 1) if Asv is not None else None,
     }
 
 
 def _ddm_direction(
     l1: float, l2: float, ln: float, wu: float, pos_key: Optional[str],
-    d: float, D: float, phi: int, fck: int, fy: int,
+    d: float, D: float, phi: int, fck: int, fy: int, phi_t: Optional[int] = None, s_fixed: int = 0,
 ) -> Dict[str, Any]:
     """
     DDM for one direction: Mo = wu l2 ln^2 / 8, longitudinal split (Cl. 31.4.3),
@@ -1316,9 +1571,12 @@ def _ddm_direction(
             if M_total <= 1e-9:
                 res[loc] = None
                 continue
-            f = design_flexural_strip(M_total / (widths[strip] / 1000.0), d, D, fck, fy, phi)
+            hog = loc != "pos"                                   # hogging (top) vs sagging (bottom) steel
+            ph_s = (phi_t if phi_t else phi) if hog else phi
+            d_s = d + (phi - ph_s) / 2.0                         # top layer: own bar size
+            f = design_flexural_strip(M_total / (widths[strip] / 1000.0), d_s, D, fck, fy, ph_s, s_fixed=s_fixed)
             if f["status"] != "OK":
-                return {"status": f["status"]}
+                return {"status": f["status"], "reason": f.get("reason", "")}
             res[loc] = {**f, "M_strip_kNm": round(M_total, 2)}
         out[f"{strip}_strip"] = res
     return out
@@ -1337,10 +1595,14 @@ def _unbalanced_moment(Mo: float, wu_LL: float, l2: float, ln: float, pos_key: O
     return max(pattern, diff)
 
 
-def _flat_attempt(c: Dict[str, Any], D: float, phi: int) -> Dict[str, Any]:
-    """Module C design at a given (D, phi): C1 thickness, DDM flexure, punching shear."""
+def _flat_attempt(c: Dict[str, Any], D: float, ph: Dict[str, int]) -> Dict[str, Any]:
+    """Module C design at a given (D, bar sizes): C1 thickness, DDM flexure, punching shear."""
     fck, fy = c["fck_used"], c["fy"]
-    ex = _exposure(c, fck, phi)
+    viol = _phi_violation(c, ph, D)
+    if viol and _DIAG.get() is None:
+        return {"status": "DEPTH_FAIL", "reason": viol}
+    phi, phi_t = ph["bot"], ph["top"]
+    ex = _exposure(c, fck, max(phi, phi_t))
     cover = ex["cover"]
     dx = D - cover - phi / 2.0
     dy = dx - phi
@@ -1369,6 +1631,7 @@ def _flat_attempt(c: Dict[str, Any], D: float, phi: int) -> Dict[str, Any]:
     D_req = flat_slab_min_thickness(ln_long, fy, D, drop_active, xd, Dd, c["edge_increase"])
     if D + TOL < D_req and _DIAG.get() is None:
         return {"status": "OK", "phi": phi, "checks": {"minimum thickness (C1)": False}}
+    s_fx = int(c["s_fixed"] or 0)
 
     # C2: DDM flexure in both directions
     dirs: Dict[str, Dict[str, Any]] = {}
@@ -1376,9 +1639,9 @@ def _flat_attempt(c: Dict[str, Any], D: float, phi: int) -> Dict[str, Any]:
         ("x", lx_cc, ly_cc, c["ln_x"], dx, c["pos_key_x"]),
         ("y", ly_cc, lx_cc, c["ln_y"], dy, c["pos_key_y"]),
     ):
-        res = _ddm_direction(l1, l2, ln, wu, pos, d, D, phi, fck, fy)
+        res = _ddm_direction(l1, l2, ln, wu, pos, d, D, phi, fck, fy, phi_t, s_fx)
         if res["status"] != "OK":
-            return {"status": res["status"]}
+            return {"status": res["status"], "reason": res.get("reason", "")}
         dirs[ax] = res
 
     # Check 1 (rulebook Section 4): l/d on the longer span, kc = 0.9 for flat slabs without drop panels
@@ -1387,8 +1650,7 @@ def _flat_attempt(c: Dict[str, Any], D: float, phi: int) -> Dict[str, Any]:
     l_long, d_long = (ly_cc, dy) if long_ax == "y" else (lx_cc, dx)
     ten = dirs[long_ax]["column_strip"]["pos"]
     kc = 1.0 if drop_active else 0.9
-    if _DIAG.get() is not None:       # fixed-depth: tighten the spacing first if l/d would fail
-        _tighten_for_deflection(ten, l_long, d_long, 23.0 if end_span else 26.0, fy, kc)
+    _tighten_for_deflection(ten, l_long, d_long, 23.0 if end_span else 26.0, fy, kc)
     defl, kt_warn = deflection_check(l_long, d_long, 23.0 if end_span else 26.0, ten["pt_prov"],
                                      ten["Ast_reqd"], ten["Ast_prov"], fy, kc)
     warns += kt_warn
@@ -1401,16 +1663,21 @@ def _flat_attempt(c: Dict[str, Any], D: float, phi: int) -> Dict[str, Any]:
     d_col = (Dd - cover - phi) if drop_active else d_avg
     pc_col = punching_check(wu=wu, panel_area_m2=area, c1=c1e, c2=c2e, d=d_col, fck=fck, fy=fy,
                             M1_kNm=M_x, M2_kNm=M_y, shear_factor=sf)
-    checks = {"minimum thickness (C1)": D + TOL >= D_req, "deflection (l/d)": defl["ok"],
-              "punching shear at column": pc_col["status"] != "FAIL"}
+    checks = {"minimum thickness (C1)": D + TOL >= D_req, "deflection (l/d)": defl["ok_margin"],
+              "punching shear at column": pc_col["status"] != "FAIL" and not pc_col["low_margin"]}
     pc_drop = None
     if drop_active:
         pc_drop = punching_check(wu=wu, panel_area_m2=area, c1=B1, c2=B2, d=d_avg, fck=fck, fy=fy,
                                  M1_kNm=M_x, M2_kNm=M_y, shear_factor=sf)
-        checks["punching shear at drop edge"] = pc_drop["status"] != "FAIL"
+        checks["punching shear at drop edge"] = pc_drop["status"] != "FAIL" and not pc_drop["low_margin"]
+
+    strips = [e for dd in dirs.values() for sk in ("column_strip", "middle_strip")
+              for e in dd[sk].values() if isinstance(e, dict) and "util_flex" in e]
+    util = {"flexure": max(e["util_flex"] for e in strips), "steel": max(e["util_steel"] for e in strips),
+            "deflection": defl["util"], "punching": max(pc_col["util"], pc_drop["util"] if pc_drop else 0.0)}
 
     return {
-        "status": "OK", "phi": phi, "cover": cover, "dx": dx, "dy": dy, "d_avg": d_avg,
+        "status": "OK", "phi": phi, "phi_bot": phi, "phi_top": phi_t, "phi_dist": 0, "util": util, "cover": cover, "dx": dx, "dy": dy, "d_avg": d_avg,
         "wu": wu, "wu_DL": wu_DL, "wu_LL": wu_LL, "w_drop": w_drop,
         "drop_active": drop_active, "Dd": Dd, "proj": proj, "proj_user": proj_user, "D_req": D_req, "dirs": dirs,
         "pc_col": pc_col, "pc_drop": pc_drop, "shear_factor": sf, "defl": defl,
@@ -1483,8 +1750,10 @@ def design_flat_slab(c: Dict[str, Any], base_warnings: List[str]) -> Dict[str, A
         D_c1 = flat_slab_min_thickness(max(c["lxn"], c["lyn"]), fy, 0.0, False, 0.0, 0.0, edge_increase)
         return _efm_required(c, failed, D_c1, warnings)
 
-    cover0 = _exposure(c, c["fck_used"], c["phi"])["cover"]
-    D_start = max(FLAT_SLAB_MIN_D, ceil_to_5(cover0 + c["phi"] / 2.0 + 50.0))
+    c["top_used"] = True
+    phi0 = max(c["phi_bot"] or AUTO_PHI_START, c["phi_top"] or AUTO_PHI_START)
+    cover0 = _exposure(c, c["fck_used"], phi0)["cover"]
+    D_start = max(FLAT_SLAB_MIN_D, ceil_to_5(cover0 + phi0 / 2.0 + 50.0))
     return _run_mode(c, _flat_attempt, D_start, _build_flat_result, warnings)
 
 
@@ -1496,8 +1765,7 @@ def _build_flat_result(c: Dict[str, Any], a: Dict[str, Any], D: int, base_warnin
         return _efm_required(c, ["w_u,LL > 3.0 w_u,DL"], a["D_req"], warnings)
     c["ddm_conditions"].append({"condition": "w_u,LL <= 3.0 w_u,DL", "ok": True})
 
-    if a["phi"] != c["phi"]:
-        warnings.append(_phi_change_note(c["phi"], a["phi"]))
+    warnings += _phi_notes(c, {**a, "phi_dist": 0})
 
     pc_col, pc_drop = a["pc_col"], a["pc_drop"]
     reinf_needed = pc_col["status"] == "REINF" or (pc_drop is not None and pc_drop["status"] == "REINF")
@@ -1511,7 +1779,8 @@ def _build_flat_result(c: Dict[str, Any], a: Dict[str, Any], D: int, base_warnin
         notes.append(f"Vu2 increased by {int(round((a['shear_factor'] - 1.0) * 100))} % at the first interior "
                      "column of an end span (conservative allowance; not in the rulebook).")
     if reinf_needed:
-        warnings.append("Punching shear reinforcement is required (tau_c2 < tau_v2 <= 1.5 tau_c2).")
+        warnings.append("Punching shear reinforcement (closed stirrups) is required "
+                        "(0.90 tau_c2 < tau_v2 <= 1.5 tau_c2).")
 
     if a["drop_active"] and a["proj"] > a["proj_user"] + TOL:
         warnings.append(f"Drop projection raised from {a['proj_user']:g} mm to {a['proj']:g} mm "
@@ -1533,7 +1802,8 @@ def _build_flat_result(c: Dict[str, Any], a: Dict[str, Any], D: int, base_warnin
         "wu_DL": round(a["wu_DL"], 2),
         "wu_LL": round(a["wu_LL"], 2),
         "fck_used": c["fck_used"],
-        "phi": a["phi"],
+        "phi": a["phi"], "phi_bot": a["phi_bot"], "phi_top": a["phi_top"], "phi_dist": None,
+        "utilisation": a["util"],
         "thickness": {"D_req_C1": round(a["D_req"], 1), "edge_beam_increase_applied": c["edge_increase"]},
         "ddm": {"conditions": c["ddm_conditions"]},
         "moments": {"x": {**a["dirs"]["x"]["totals"], "Mo": a["dirs"]["x"]["Mo"]},
@@ -1580,6 +1850,20 @@ def _flexible_beam_info(c: Dict[str, Any], warnings: List[str]) -> Dict[str, Any
     return out
 
 
+def _finalise(c: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
+    """Attach the verdict and the lock / Auto summary to a PASS result."""
+    if result.get("status") == STATUS_PASS:
+        result.setdefault("verdict", VERDICT_PASS)
+        result["fy_used"] = c["fy"]
+        result["locks"] = {
+            "D": c["D_fixed"] or "Auto", "fck": "Auto" if c["fck_auto"] else c["fck"],
+            "fy": "Auto" if c["fy_auto"] else c["fy"], "phi_bot": c["phi_bot"] or "Auto",
+            "phi_top": c["phi_top"] or "Auto", "phi_dist": c["phi_dist"] or "Auto",
+            "s_fixed": c["s_fixed"] or "Auto",
+        }
+    return result
+
+
 def run_slab_design(inputs: Dict[str, Any]) -> Dict[str, Any]:
     """
     Master v2.0 controller.
@@ -1594,16 +1878,31 @@ def run_slab_design(inputs: Dict[str, Any]) -> Dict[str, Any]:
 
     c: Dict[str, Any] = dict(clean)
 
-    # Step 1: material and cover enforcement (grade upgrade is reported once, here)
-    ex = _exposure(c, c["fck"], c["phi"])
-    c["fck_used"] = ex["fck"]
-    warnings.extend(w for w in ex["warnings"] if w.startswith("Concrete grade upgraded"))
+    # Step 1: material enforcement.  Auto grade = IS 456 Table 5 minimum for the exposure (stepped up later,
+    # in fixed-depth mode only, when flexure / shear / punching need it).  An explicit grade is LOCKED: below
+    # the exposure minimum it is a FAIL (Cl. 8.2.4 / Table 5), never a silent upgrade.
+    phi_probe = max(c["phi_bot"], c["phi_top"], AUTO_PHI_START if not (c["phi_bot"] or c["phi_top"]) else 0)
+    fck_min = get_exposure_requirements(c["exposure"], min(SUPPORTED_FCK), phi_probe)["fck"]
+    c["fck_min"] = fck_min
+    if c["fck_auto"]:
+        c["fck_used"] = fck_min
+        c["fck"] = fck_min
+        warnings.append(f"Concrete grade: Auto = M{fck_min} (IS 456 Table 5 minimum for {c['exposure']} exposure).")
+    else:
+        if c["fck"] < fck_min:
+            msg = (f"Locked concrete grade M{c['fck']} is below the IS 456 Cl. 8.2.4 / Table 5 minimum of "
+                   f"M{fck_min} for {c['exposure']} exposure. Choose M{fck_min} or higher, or set the grade to Auto.")
+            return {"status": STATUS_FAIL, "verdict": "FAIL", "message": msg, "warnings": _dedupe(warnings),
+                    "failed_checks": ["Concrete grade vs exposure (IS 456 Cl. 8.2.4, Table 5)"]}
+        c["fck_used"] = c["fck"]
+    if c["fy_auto"]:
+        warnings.append("Steel grade: Auto = Fe 415.")
 
     support = c["support_type"]
 
     # Step 2.1: column-supported systems go straight to Module C
     if support == SUPPORT_COLUMN:
-        return design_flat_slab(c, warnings)
+        return _finalise(c, design_flat_slab(c, warnings))
     if support == SUPPORT_FLEX_BEAM:
         return _flexible_beam_info(c, warnings)
 
@@ -1662,4 +1961,4 @@ def run_slab_design(inputs: Dict[str, Any]) -> Dict[str, Any]:
             }
         result.setdefault("notes", []).append(
             f"Supporting beams verified stiff: D_beam = {c['beam_depth']:.0f} mm >= {need:.0f} mm.")
-    return result
+    return _finalise(c, result)

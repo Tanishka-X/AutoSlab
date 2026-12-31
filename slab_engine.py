@@ -110,6 +110,23 @@ TOL = 1e-9
 # Demand / Capacity <= MAX_UTIL on every governing check (a 10 % reserve for site tolerances).
 MAX_UTIL = 0.90
 PUNCH_STIRRUP_UTIL = 1.5 * MAX_UTIL      # 1.35: tau_v2 / tau_c2 limit when closed stirrups are provided
+_UTIL: contextvars.ContextVar = contextvars.ContextVar("util_limit", default=MAX_UTIL)
+
+
+def _u() -> float:
+    """Utilisation limit of the current run (0.90 unless the user entered ``util_limit``)."""
+    return _UTIL.get()
+
+
+def _ps() -> float:
+    """Punching limit with closed stirrups = 1.5 x the utilisation limit (1.35 at 0.90)."""
+    return 1.5 * _UTIL.get()
+
+
+def verdict_low_margin(u: float) -> str:
+    return VERDICT_LOW_MARGIN if abs(u - MAX_UTIL) < 1e-9 else f"PASS (Low Margin — above the {u:.2f} utilisation target)"
+
+
 VERDICT_PASS = "PASS"
 VERDICT_LOW_MARGIN = "PASS (Low Margin — <10% Site Reserve)"
 AUTO_PHI_START = 10                      # Auto bar diameter starts at 10 mm (8 mm if 10 mm > D/8)
@@ -302,10 +319,10 @@ def design_flexural_strip(
     Mu = abs(Mu_kNm)
     R = Mu * 1e6 / (b * d * d)
     flags: List[str] = []
-    if R > MAX_UTIL * R_lim + 1e-12:
+    if R > _u() * R_lim + 1e-12:
         if _DIAG.get() is None:
             return {"status": "DEPTH_FAIL", "R": round(R, 3), "R_lim": round(R_lim, 3),
-                    "reason": "flexure: R/R_lim > 0.90"}
+                    "reason": f"flexure: R/R_lim > {_u():.2f}"}
         if R > R_lim + 1e-12:
             flags.append("R>R_lim")    # fixed-depth: carry on with the singly-reinforced formula, flagged
 
@@ -316,7 +333,7 @@ def design_flexural_strip(
     Ast_reqd = pt_reqd / 100.0 * b * d
     Ast_min = min_pt / 100.0 * b * D
     Ast_design = max(Ast_reqd, Ast_min)
-    Ast_target = max(Ast_reqd / MAX_UTIL, Ast_min)       # 10 % site reserve on the flexure-governed steel
+    Ast_target = max(Ast_reqd / _u(), Ast_min)       # 10 % site reserve on the flexure-governed steel
 
     cap = s_cap if s_cap is not None else min(3.0 * d, float(MAX_SPACING_CAP))
     A1 = bar_area(phi)
@@ -328,7 +345,7 @@ def design_flexural_strip(
                 return {"status": "DEPTH_FAIL", "reason": f"locked spacing {s_prov} mm > min(3d, 300) = {cap:.0f} mm"}
             flags.append("s>cap")
         if _DIAG.get() is None and b * A1 / s_prov < Ast_target - 1e-9:
-            return {"status": "DEPTH_FAIL", "reason": f"locked spacing {s_prov} mm gives Ast,prov < Ast,reqd / 0.90"}
+            return {"status": "DEPTH_FAIL", "reason": f"locked spacing {s_prov} mm gives Ast,prov < Ast,reqd / {_u():.2f}"}
     else:
         s_prov = floor_to_25(min(b * A1 / Ast_target, floor_to_25(cap)))
         if s_prov < MIN_BAR_SPACING:
@@ -386,7 +403,7 @@ def deflection_check(
     return (
         {
             "ok": util <= 1.0 + TOL,                 # code limit (U <= 1.00)
-            "ok_margin": util <= MAX_UTIL + TOL,     # with the 10 % site reserve (U <= 0.90)
+            "ok_margin": util <= _u() + TOL,     # with the 10 % site reserve (U <= 0.90)
             "util": round(util, 3),
             "ld_basic": ld_basic,
             "kt": kt,
@@ -410,7 +427,7 @@ def shear_check(Vu_kN: float, d: float, D: float, pt_support: float, fck: int) -
     return (
         {
             "ok": util <= 1.0 + TOL,                 # code limit
-            "ok_margin": util <= MAX_UTIL + TOL,     # with the 10 % site reserve
+            "ok_margin": util <= _u() + TOL,     # with the 10 % site reserve
             "util": round(util, 3),
             "Vu": round(max(Vu_kN, 0.0), 2),
             "tau_v": round(tau_v, 3),
@@ -442,11 +459,11 @@ def _tighten_for_deflection(ten: Dict[str, Any], lx: float, d: float, ld_basic: 
         return res["util"]
 
     s0 = s = int(ten["spacing"])
-    if util(s) <= MAX_UTIL + TOL:
+    if util(s) <= _u() + TOL:
         return
     while s - SITE_SPACING_STEP >= MIN_BAR_SPACING:
         s -= SITE_SPACING_STEP
-        if util(s) <= MAX_UTIL + TOL:
+        if util(s) <= _u() + TOL:
             break
     if s != s0:
         Ast_prov = 1000.0 * A1 / s
@@ -559,6 +576,17 @@ def validate_inputs(inp: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str], Lis
             errors.append(f"{label} must be Auto or one of {list(STANDARD_BARS)}.")
         c[key] = v
     c["phi"] = c["phi_bot"]                  # legacy alias
+    ul = inp.get("util_limit")
+    if ul is None or ul == "" or (isinstance(ul, str) and ul.strip().lower() == "auto"):
+        ul = 0
+    try:
+        ul = float(ul)
+    except (TypeError, ValueError):
+        errors.append("Utilisation ratio must be blank / 0 (default 0.90) or a number between 0.50 and 1.00.")
+        ul = 0.0
+    if ul != 0 and not 0.50 <= ul <= 1.00:
+        errors.append("Utilisation ratio must be blank / 0 (default 0.90) or a number between 0.50 and 1.00.")
+    c["util_limit"] = ul if ul else MAX_UTIL
     c["s_fixed"] = _num(inp, "s_fixed", errors, label="Fixed main-bar spacing s_fixed (mm)", required=False,
                         default=0, lo=0.0, integer=True)
     if c["s_fixed"] and (not MIN_BAR_SPACING <= c["s_fixed"] <= MAX_SPACING_CAP or c["s_fixed"] % 5 != 0):
@@ -890,7 +918,7 @@ def run_bounded_loop(c, attempt_fn, D_start, build_fn, base_warnings):
         for ph in combos:
             att = attempt_fn(c, D, ph)
             if att["status"] == "DEPTH_FAIL":
-                reason = [att.get("reason") or "flexure (R/R_lim > 0.90)"]
+                reason = [att.get("reason") or f"flexure (R/R_lim > {_u():.2f})"]
                 break
             if att["status"] == "CONGESTION":
                 reason = ["bar spacing < 75 mm at every permitted bar size"]
@@ -910,7 +938,7 @@ def run_bounded_loop(c, attempt_fn, D_start, build_fn, base_warnings):
     return {
         "status": STATUS_FAIL,
         "message": (
-            f"No slab thickness up to MAX_D = {MAX_D} mm keeps every Demand/Capacity ratio <= {MAX_UTIL:.2f} "
+            f"No slab thickness up to MAX_D = {MAX_D} mm keeps every Demand/Capacity ratio <= {_u():.2f} "
             f"(last failing check: {', '.join(last_reasons)}). Review the span, load, locked inputs "
             f"(grade, bar sizes, spacing) or consider a beam-supported / ribbed system."
         ),
@@ -930,7 +958,7 @@ def _run_mode(c, attempt_fn, D_start, build_fn, base_warnings):
 
 def _level(util: float) -> str:
     """Site-reserve classification of a Demand/Capacity ratio."""
-    if util <= MAX_UTIL + TOL:
+    if util <= _u() + TOL:
         return "pass"
     if util <= 1.0 + TOL:
         return "low_margin"
@@ -997,12 +1025,12 @@ def _fixed_checks(c: Dict[str, Any], a: Dict[str, Any], D: int) -> List[Dict[str
             if not pc:
                 continue
             u = pc["util"]
-            if u <= MAX_UTIL + TOL:
+            if u <= _u() + TOL:
                 lvl, note = "pass", ""
-            elif u <= PUNCH_STIRRUP_UTIL + TOL:
-                lvl, note = "pass", "closed stirrups required (0.90 < tau_v2/tau_c2 <= 1.35)"
+            elif u <= _ps() + TOL:
+                lvl, note = "pass", f"closed stirrups required ({_u():.2f} < tau_v2/tau_c2 <= {_ps():.2f})"
             elif u <= 1.5 + TOL:
-                lvl, note = "low_margin", "closed stirrups required; within the 1.5 tau_c2 code limit but without the 10 % reserve"
+                lvl, note = "low_margin", "closed stirrups required; within the 1.5 tau_c2 code limit but above the utilisation target"
             else:
                 lvl, note = "fail", "tau_v2 > 1.5 tau_c2 (Cl. 31.6.3)"
             add(f"{label}: U = tau_v2 / tau_c2", "punching", util=u, level=lvl, actual=pc["tau_v2"],
@@ -1153,7 +1181,7 @@ def _fixed_core(c, attempt_fn, D_start, build_fn, base_warnings):
                          f"(phi {e['phi']} mm) to raise Ast,prov and kt for the l/d check.")
     if lows:
         notes.append("LOW MARGIN: " + "; ".join(f"{k['name']} (U = {k['util']:.2f})" for k in lows)
-                     + " - the 10 % site reserve is not available at this fixed depth.")
+                     + f" - the {_u():.2f} utilisation target cannot be met at this fixed depth.")
     res["warnings"] = _dedupe(notes)
 
     D_auto = None
@@ -1163,7 +1191,7 @@ def _fixed_core(c, attempt_fn, D_start, build_fn, base_warnings):
         if ref.get("status") == STATUS_PASS:
             D_auto = ref["D"]
     res["mode"] = "fixed"
-    res["verdict"] = VERDICT_LOW_MARGIN if (lows and not failed) else VERDICT_PASS
+    res["verdict"] = verdict_low_margin(_u()) if (lows and not failed) else VERDICT_PASS
     res["fixed_depth"] = {
         "D_fixed": D, "phi_tried": sorted({p["bot"] for p in cands}), "phi_selected": best["phi_bot"],
         "phi_sets": cands, "checks": checks,
@@ -1202,7 +1230,7 @@ def run_fixed_depth(c, attempt_fn, D_start, build_fn, base_warnings):
     if res.get("fck_used") and res["fck_used"] != c["fck_min"]:
         res["warnings"] = _dedupe(list(res.get("warnings", [])) + [
             f"Auto concrete grade stepped from M{c['fck_min']} (IS 456 Table 5 minimum) to M{res['fck_used']} "
-            "only to bring flexure / shear / punching within the 0.90 utilisation limit."])
+            f"only to bring flexure / shear / punching within the {_u():.2f} utilisation limit."])
     return res
 
 
@@ -1516,13 +1544,13 @@ def punching_check(
     tau_c2 = ks * 0.25 * math.sqrt(fck)
 
     util = tau_v2 / tau_c2
-    if util <= MAX_UTIL + TOL:
+    if util <= _u() + TOL:
         status = "PASS"
     elif util <= 1.5 + TOL:
         status = "REINF"
     else:
         status = "FAIL"
-    low_margin = status == "REINF" and util > PUNCH_STIRRUP_UTIL + TOL
+    low_margin = status == "REINF" and util > _ps() + TOL
     Asv = (tau_v2 - 0.5 * tau_c2) * bo * d / (0.87 * fy) if status == "REINF" else None
     return {
         "status": status, "d": round(d, 1), "bo": round(bo, 1),
@@ -1859,12 +1887,30 @@ def _finalise(c: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
             "D": c["D_fixed"] or "Auto", "fck": "Auto" if c["fck_auto"] else c["fck"],
             "fy": "Auto" if c["fy_auto"] else c["fy"], "phi_bot": c["phi_bot"] or "Auto",
             "phi_top": c["phi_top"] or "Auto", "phi_dist": c["phi_dist"] or "Auto",
-            "s_fixed": c["s_fixed"] or "Auto",
+            "s_fixed": c["s_fixed"] or "Auto", "util_limit": c["util_limit"],
         }
     return result
 
 
 def run_slab_design(inputs: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Public entry point.  The optional input ``util_limit`` (0 / blank = 0.90, else 0.50-1.00) replaces the 0.90
+    site-reserve limit on EVERY governing check, so the weakest (most utilised) section reaches that ratio.
+    """
+    clean, errors, _ = validate_inputs(inputs)
+    token = _UTIL.set(clean["util_limit"] if not errors else MAX_UTIL)
+    try:
+        res = _run_slab_design(inputs)
+    finally:
+        _UTIL.reset(token)
+    if res.get("status") in (STATUS_PASS, STATUS_FAIL) and not errors:
+        res["util_limit"] = clean["util_limit"]
+        if isinstance(res.get("audit"), dict):
+            res["audit"]["util_limit"] = clean["util_limit"]
+    return res
+
+
+def _run_slab_design(inputs: Dict[str, Any]) -> Dict[str, Any]:
     """
     Master v2.0 controller.
 

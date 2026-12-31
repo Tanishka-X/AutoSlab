@@ -53,7 +53,7 @@ DEFAULTS: Dict[str, Any] = dict(
     k_c1=400, k_c2=400, k_H=3200, k_nspy=3, k_posx=FLAT_POSITIONS[0], k_posy=FLAT_POSITIONS[0],
     k_aeb=0.0, k_drop=False, k_proj=100, k_xd=1000, k_cap1=0, k_cap2=0, k_offset=0.0, k_lat=False,
     k_wLL=3.0, k_wFF=1.0, k_exp="Moderate", k_fck="Auto", k_fy="Auto", k_phibot="Auto", k_phitop="Auto",
-    k_phidist="Auto", k_sfixed=0, k_Dmin=0, k_cov=0,
+    k_phidist="Auto", k_sfixed=0, k_util=0.0, k_Dmin=0, k_cov=0,
     k_Dfixed=0,
 )
 
@@ -78,7 +78,8 @@ def sidebar_inputs() -> Dict[str, Any]:
     S = st.session_state
     sb = st.sidebar
     sb.title("Slab design inputs")
-    project = sb.text_input("Project / slab reference", key="k_project")
+    project = sb.text_input("Project / slab reference", key="k_project",
+                           help="Shown as the Nomenclature in the reinforcement schedule and used in the report title and file names.")
     sb.button("Reset all inputs", on_click=reset_inputs)
 
     inp: Dict[str, Any] = {}
@@ -208,6 +209,12 @@ def sidebar_inputs() -> Dict[str, Any]:
         "Main-bar spacing s_fixed (mm) \u2014 0 = Auto", min_value=0, max_value=300, step=5, key="k_sfixed",
         help="0 = Auto (rounded down to 25 mm multiples, 75-300 mm). An entered spacing is locked and audited for "
              "steel utilisation, deflection and s <= min(3d, 300 mm).")
+    inp["util_limit"] = sb.number_input(
+        "Utilisation ratio (optional) \u2014 0 = default 0.90", min_value=0.0, max_value=1.0, step=0.05, format="%.2f",
+        key="k_util",
+        help="Leave 0 for the default 0.90 (10 % site reserve). Enter a ratio between 0.50 and 1.00 and every check "
+             "(flexure, steel, deflection, shear, punching) is designed / audited against it, so the weakest "
+             "(most utilised) section reaches that ratio. 1.00 = full IS 456 capacity, no reserve.")
 
     with sb.expander("Advanced overrides"):
         st.caption("Leave at 0 for a fully automatic design.")
@@ -252,10 +259,10 @@ def render_fixed_depth(res: Dict[str, Any]) -> None:
     if fd["failed"]:
         st.error(f"{len(fd['failed'])} of {n} checks FAIL at this depth. The schedule below is the best one found.")
     elif fd.get("low_margin"):
-        st.warning(f"**{res.get('verdict')}**: {len(fd['low_margin'])} of {n} checks have 0.90 < U <= 1.00 "
-                   f"({'; '.join(fd['low_margin'])}). They satisfy IS 456 but not the 10 % site reserve.")
+        st.warning(f"**{res.get('verdict')}**: {len(fd['low_margin'])} of {n} checks have {R._lim(res):.2f} < U <= 1.00 "
+                   f"({'; '.join(fd['low_margin'])}). They satisfy IS 456 but exceed the {R._lim(res):.2f} utilisation target.")
     else:
-        st.success(f"All {n} checks PASS (U <= 0.90) at the fixed depth D = {fd['D_fixed']} mm.")
+        st.success(f"All {n} checks PASS (U <= {R._lim(res):.2f}) at the fixed depth D = {fd['D_fixed']} mm.")
     st.dataframe(R.fixed_depth_table(res), hide_index=True)
     if fd.get("phi_selected") is not None and fd.get("phi_tried"):
         st.caption(f"Bar diameters tried (mm): {', '.join(str(b) for b in fd['phi_tried'])}; "
@@ -275,7 +282,7 @@ def section_summary(res: Dict[str, Any], inp: Dict[str, Any]) -> None:
         col.metric(label, value, help=None)
         col.caption(unit)
     st.subheader("Reinforcement schedule")
-    st.dataframe(R.reinforcement_table(res), hide_index=True)
+    st.dataframe(R.reinforcement_table(res, inp.get("slab_ref")), hide_index=True)
 
     extras = []
     tm = res.get("torsion_mesh")
@@ -335,8 +342,10 @@ def section_audit(res: Dict[str, Any]) -> None:
         a.markdown(f"**{u['check']}**  \n<small>{u['rule']}</small>", unsafe_allow_html=True)
         b.progress(min(u["ratio"], 1.0), text=f"{u['demand']:.3f} / {u['capacity']:.3f} {u['unit']}  (ratio {u['ratio']:.2f})")
         c.markdown(f":{STATUS_COLOUR[u['status']]}[**{u['status']}**]")
-    st.caption("Utilisation U = demand / capacity. U <= 0.90 is OK (10 % site reserve); 0.90 < U <= 1.00 is LOW MARGIN "
-               "(passes IS 456, no reserve); U > 1.00 fails. Punching: U = tau_v2 / tau_c2 <= 0.90, or <= 1.35 with closed stirrups.")
+    lim = R._lim(res)
+    st.caption(f"Utilisation U = demand / capacity. U <= {lim:.2f} is OK; {lim:.2f} < U <= 1.00 is LOW MARGIN "
+               f"(passes IS 456, above the target); U > 1.00 fails. Punching: U = tau_v2 / tau_c2 <= {lim:.2f}, "
+               f"or <= {1.5 * lim:.2f} with closed stirrups.")
 
 
 def safe_name(text: str) -> str:
@@ -383,7 +392,7 @@ def section_drawing(res: Dict[str, Any], inp: Dict[str, Any]) -> None:
 def section_downloads(res: Dict[str, Any], inp: Dict[str, Any], project: str, number: str = "6") -> None:
     st.header(f"{number}. Download the report")
     title = f"RC Slab Design - {project}"
-    status_line = {"PASS": f"{res.get('classification', '')} - all checks satisfied (U <= 0.90)",
+    status_line = {"PASS": f"{res.get('classification', '')} - all checks satisfied (U <= {R._lim(res):.2f})",
                    "FAIL": "Design failed", "INFO": "Not automated for these inputs", "ERROR": "Input error"}[res["status"]]
     if res["status"] == "PASS" and res.get("verdict") not in (None, "PASS"):
         status_line = f"{res.get('classification', '')} - {res['verdict']}"
@@ -415,6 +424,7 @@ def section_downloads(res: Dict[str, Any], inp: Dict[str, Any], project: str, nu
 def main() -> None:
     inp = sidebar_inputs()
     project = inp.pop("_project")
+    inp["slab_ref"] = project
 
     st.title("Automated RC Slab Design Dashboard")
     st.caption("IS 456:2000 | rule set v2.0 after Pillai & Menon, Reinforced Concrete Design (2nd Ed.) | "
@@ -448,11 +458,11 @@ def main() -> None:
         st.error(f"**Fixed-depth audit failed.** {res['message']}")
     elif res.get("verdict") not in (None, "PASS"):
         st.warning(f"**{res['classification']}** - **{res['verdict']}** at D = {res['D']} mm. Every IS 456 check passes, "
-                   "but some utilisations are between 0.90 and 1.00 (see the Safety audit).")
+                   f"but some utilisations are between {R._lim(res):.2f} and 1.00 (see the Safety audit).")
     elif res.get("mode") == "fixed":
-        st.success(f"**{res['classification']}** - every check is satisfied (U <= 0.90) at the fixed depth D = {res['D']} mm.")
+        st.success(f"**{res['classification']}** - every check is satisfied (U <= {R._lim(res):.2f}) at the fixed depth D = {res['D']} mm.")
     else:
-        st.success(f"**{res['classification']}** - every check is satisfied (every utilisation <= 0.90).")
+        st.success(f"**{res['classification']}** - every check is satisfied (every utilisation <= {R._lim(res):.2f}).")
         if res["module"] == "C" and res["punching"].get("shear_reinforcement_required"):
             st.warning("Punching shear reinforcement is required at the interior column (see the Safety audit section).")
 
